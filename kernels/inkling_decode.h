@@ -22,6 +22,7 @@ typedef struct inkling_layer_weights {
     const float * k_conv, * v_conv, * attn_conv, * ffn_conv;
     const float * router, * router_bias;
     const void * gate_up, * down;
+    const float * gate_up_scale, * down_scale;
     const float * ctrl_gain, * ctrl_forget, * ctrl_norm;
     int32_t expert_quant;
     int32_t windowed;
@@ -43,9 +44,29 @@ INKLING_DECODE_EXPORT int inkling_repack_q8(const void * src, void * dst, int ro
 
 typedef struct inkling_session inkling_session;
 
+enum inkling_kv_type {
+    INKLING_KV_Q8 = 0,
+    INKLING_KV_Q4 = 1,
+};
+
+typedef struct inkling_kv_stats {
+    int32_t kv_type;
+    int32_t page_tokens;
+    int32_t allocated_pages;
+    int32_t max_pages;
+    uint64_t page_bytes;
+    uint64_t total_bytes;
+} inkling_kv_stats;
+
 // One text sequence and one HIP stream. Weights must outlive the session.
 INKLING_DECODE_EXPORT int inkling_session_create(const inkling_weights * weights,
     int context, void * stream, inkling_session ** out);
+INKLING_DECODE_EXPORT int inkling_session_create_ex(const inkling_weights * weights,
+    int context, int kv_type, void * stream, inkling_session ** out);
+INKLING_DECODE_EXPORT int inkling_session_reserve_kv(inkling_session * session, int tokens);
+INKLING_DECODE_EXPORT int inkling_session_kv_stats(const inkling_session * session, inkling_kv_stats * out);
+INKLING_DECODE_EXPORT int inkling_session_release_wide(inkling_session * session);
+INKLING_DECODE_EXPORT int inkling_session_set_stream(inkling_session * session, void * stream);
 INKLING_DECODE_EXPORT int inkling_session_reset(inkling_session * session);
 INKLING_DECODE_EXPORT int inkling_session_destroy(inkling_session * session);
 INKLING_DECODE_EXPORT int inkling_session_enable_graph(inkling_session * session, int enabled);

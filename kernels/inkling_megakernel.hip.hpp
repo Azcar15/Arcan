@@ -15,6 +15,53 @@ struct alignas(16) MegaIQ4Tile16 {
 };
 static_assert(sizeof(MegaIQ4Tile16) == 288);
 
+struct alignas(16) MegaNVFP4Tile16 {
+    uint32_t packed[16][4];
+    uint16_t scales[16];
+};
+static_assert(sizeof(MegaNVFP4Tile16) == 288);
+
+struct alignas(16) MegaQ5KTile16 {
+    uint32_t packed[16][4];
+    uint2 meta[16];
+};
+static_assert(sizeof(MegaQ5KTile16) == 384);
+
+__device__ __forceinline__ uint32_t mega_q5k_unpack_4(uint32_t nibs, uint32_t qh4) {
+    return (nibs & 0x0f0f0f0fu) | (((qh4 & 0xFu) * 0x02040810u) & 0x10101010u);
+}
+
+struct MegaUe4m3Lut128 {
+    uint16_t v[128];
+};
+constexpr MegaUe4m3Lut128 make_mega_ue4m3_lut128() {
+    MegaUe4m3Lut128 t{};
+    constexpr uint16_t sub[8] = {0x0000u, 0x1400u, 0x1800u, 0x1A00u, 0x1C00u, 0x1D00u, 0x1E00u, 0x1F00u};
+    for (uint32_t i = 0; i < 8; ++i) t.v[i] = sub[i];
+    for (uint32_t i = 8; i < 127; ++i) t.v[i] = static_cast<uint16_t>((i + 0x38u) << 7);
+    t.v[127] = 0x0000u;
+    return t;
+}
+__device__ __constant__ MegaUe4m3Lut128 k_mega_ue4m3_f16_lut = make_mega_ue4m3_lut128();
+
+__device__ __forceinline__ float mega_ue4m3_to_f32(uint32_t x) {
+    const uint32_t u = x & 0x7Fu;
+    const uint32_t norm = (u == 127u) ? 0u : ((u + 0x38u) << 7);
+    const uint32_t sub = __builtin_amdgcn_perm(0x1F1E1D1Cu, 0x1A181400u, (u & 7u) << 8);
+    const uint16_t h16 = static_cast<uint16_t>((u < 8u) ? sub : norm);
+    _Float16 out;
+    __builtin_memcpy(&out, &h16, 2);
+    return float(out);
+}
+
+__device__ __forceinline__ uint32_t mega_nvfp4_lookup_4(uint32_t n4) {
+    const uint32_t sel = n4 & 0x07070707u;
+    const uint32_t r_pos = __builtin_amdgcn_perm(0x0c080604u, 0x03020100u, sel);
+    const uint32_t r_neg = __builtin_amdgcn_perm(0xf4f8fafcu, 0xfdfeff00u, sel);
+    const uint32_t mask = __builtin_amdgcn_perm(0xffffffffu, 0u, (n4 >> 1) & 0x04040404u);
+    return (r_neg & mask) | (r_pos & ~mask);
+}
+
 __device__ __forceinline__ uint32_t mega_iq4_lookup_4(uint32_t n4) {
     const uint32_t sel = n4 & 0x07070707u;
     const uint32_t r_lo = __builtin_amdgcn_perm(0xf6eaddcfu, 0xbfad9881u, sel);
@@ -86,8 +133,8 @@ __device__ __forceinline__ float mega_eval_q8_q8(
 
 __device__ __forceinline__ float mega_situ(float gate, float up) {
     const float clamped_gate = 4.0f * tanhf(gate * 0.25f);
-    const float clamped_up = 25.0f * tanhf(up / 25.0f);
-    return (clamped_gate / (1.0f + expf(-gate))) * clamped_up;
+    const float clamped_up = 25.0f * tanhf(up * 0.04f);
+    return (clamped_gate / (1.0f + exp2f(-gate * 1.4426950408889634f))) * clamped_up;
 }
 
 __device__ __forceinline__ float mega_fdot2_u4(uint4 a, uint4 b, float acc) {
@@ -109,8 +156,8 @@ __device__ __forceinline__ float mega_reduce72(const float * arr, int lane) {
     return wave_sum_dpp32(p);
 }
 
-__device__ __forceinline__ void mega_bar(Scratch * s) {
-    inkling_grid_barrier(&s->mega_bar[0], &s->mega_bar[32], uint32_t(gridDim.x));
+__device__ __forceinline__ bool mega_bar(Scratch * s) {
+    return inkling_grid_barrier(&s->mega_bar[0], &s->mega_bar[32], uint32_t(gridDim.x));
 }
 
 __device__ __forceinline__ int mega_stage_tid(int salt) {
@@ -172,7 +219,7 @@ struct MegaShared {
     };
 };
 
-__device__ __forceinline__ void mega_embed(
+__device__ __forceinline__ bool mega_embed(
         const MegaContext * ctx, MegaShared & smem, InputStep step, int salt) {
     Scratch * s = ctx->scratch;
     const int tid = mega_stage_tid(salt);
@@ -199,7 +246,7 @@ __device__ __forceinline__ void mega_embed(
             s->residual[0][i] = s->residual[0][i] * inv * gamma[i];
         }
     }
-    mega_bar(s);
+    return mega_bar(s);
 }
 
 __device__ __forceinline__ void mega_compute_row_weights(
@@ -226,7 +273,7 @@ __device__ __forceinline__ void mega_compute_row_weights(
 }
 
 template<bool MultiQuery>
-__device__ __forceinline__ void mega_depth_read(
+__device__ __forceinline__ bool mega_depth_read(
         const MegaContext * ctx, MegaShared & smem, int retained, const float * cur,
         const float * query, const float * gamma, int out_streams,
         float * out_f32, _Float16 * out_f16, InklingQ8Act * out_q8,
@@ -442,11 +489,11 @@ __device__ __forceinline__ void mega_depth_read(
             }
         }
     }
-    mega_bar(s);
+    return mega_bar(s);
 }
 
 template<int Stage>
-__device__ __forceinline__ void mega_loop_controls(
+__device__ __forceinline__ bool mega_loop_controls(
         const MegaContext * ctx, MegaShared & smem, int ip, int salt) {
     Scratch * s = ctx->scratch;
     const int tid = mega_stage_tid(salt);
@@ -490,7 +537,7 @@ __device__ __forceinline__ void mega_loop_controls(
             const float val = fmaf(s->rms[ch_out], total, s->msg_partial[core][ch_out][row_out]);
             s->rank_state_f16[ch_out][row_out] = static_cast<_Float16>(val);
         }
-        mega_bar(s);
+        if (!mega_bar(s)) return false;
 
         // Phase 2: merge (216 tiles across gdim blocks, 2 iters/block for gdim >= 108)
         const int row_in_blk = tid >> 3;
@@ -532,7 +579,7 @@ __device__ __forceinline__ void mega_loop_controls(
             }
             if (it == 0) __syncthreads();
         }
-        mega_bar(s);
+        if (!mega_bar(s)) return false;
 
         // Phase 3: parallel norm + Q8 directly from LDS smem.ctrl.mv
         if (wave_id < 2) {
@@ -547,7 +594,7 @@ __device__ __forceinline__ void mega_loop_controls(
                 inkling_quantize_wave_q8(val, s->input_q8[ch][kb], lane);
             }
         }
-        mega_bar(s);
+        if (!mega_bar(s)) return false;
     } else {
         // Stage == 1: channel 3 only
         if (bid < 64) {
@@ -566,7 +613,7 @@ __device__ __forceinline__ void mega_loop_controls(
                 s->rank_state_f16[3][row] = static_cast<_Float16>(val);
             }
         }
-        mega_bar(s);
+        if (!mega_bar(s)) return false;
 
         if (bid < 72) {
             const int kb = bid;
@@ -600,7 +647,7 @@ __device__ __forceinline__ void mega_loop_controls(
                 s->ctrl_sq[3][kb] = blk_sq;
             }
         }
-        mega_bar(s);
+        if (!mega_bar(s)) return false;
 
         if (bid < 72 && wave_id == 0) {
             const int kb = bid;
@@ -610,12 +657,13 @@ __device__ __forceinline__ void mega_loop_controls(
             s->input_f16[3][idx] = static_cast<_Float16>(val);
             inkling_quantize_wave_q8(val, s->input_q8[3][kb], lane);
         }
-        mega_bar(s);
+        if (!mega_bar(s)) return false;
     }
+    return true;
 }
 
 template<bool Looped>
-__device__ __forceinline__ void mega_qkv(
+__device__ __forceinline__ bool mega_qkv(
         const MegaContext * ctx, MegaShared & smem, int ip, bool local, int salt) {
     Scratch * s = ctx->scratch;
     const int tid = mega_stage_tid(salt);
@@ -712,10 +760,10 @@ __device__ __forceinline__ void mega_qkv(
         }
         if (base + gdim * 2 < total_tiles) __syncthreads();
     }
-    mega_bar(s);
+    return mega_bar(s);
 }
 
-__device__ __forceinline__ void mega_attend(
+__device__ __forceinline__ bool mega_attend(
         const MegaContext * ctx, MegaShared & smem, int ip, int il,
         InputStep step, int chunks, int chunk_size, bool local, UndoVisit * undo, int salt) {
     const int position = step.position();
@@ -817,8 +865,7 @@ __device__ __forceinline__ void mega_attend(
                 }
             }
         }
-        mega_bar(ctx->scratch);
-        return;
+        return mega_bar(ctx->scratch);
     }
 
     const int active_chunks = (count + chunk_size - 1) / chunk_size;
@@ -940,7 +987,7 @@ __device__ __forceinline__ void mega_attend(
         }
         if (job + gdim < total_jobs) __syncthreads();
     }
-    mega_bar(ctx->scratch);
+    if (!mega_bar(ctx->scratch)) return false;
 
     {
         Scratch * s = ctx->scratch;
@@ -971,10 +1018,10 @@ __device__ __forceinline__ void mega_attend(
             inkling_quantize_wave_q8(out_v, s->attn_q8[head * 4 + wave_id], lane);
         }
     }
-    mega_bar(ctx->scratch);
+    return mega_bar(ctx->scratch);
 }
 
-__device__ __forceinline__ void mega_o_post_conv(
+__device__ __forceinline__ bool mega_o_post_conv(
         const MegaContext * ctx, MegaShared & smem, int ip, int il,
         InputStep step, bool new_block, int retained, UndoVisit * undo, int salt) {
     Scratch * s = ctx->scratch;
@@ -1028,10 +1075,10 @@ __device__ __forceinline__ void mega_o_post_conv(
         }
         if (m_tile + gdim < (width / 16)) __syncthreads();
     }
-    mega_bar(s);
+    return mega_bar(s);
 }
 
-__device__ __forceinline__ void mega_moe(
+__device__ __forceinline__ bool mega_moe(
         const MegaContext * ctx, MegaShared & smem, int ip, int il,
         InputStep step, UndoVisit * undo, int salt) {
     // 1. Router logits (128 experts across gdim blocks)
@@ -1059,7 +1106,7 @@ __device__ __forceinline__ void mega_moe(
             }
             if (e + gdim < mega_experts) __syncthreads();
         }
-        mega_bar(s);
+        if (!mega_bar(s)) return false;
     }
 
     // 2. Top-8 selection redundantly in wave 0 of all blocks into LDS (zero dynamic stack arrays!)
@@ -1271,7 +1318,7 @@ __device__ __forceinline__ void mega_moe(
             }
             if (job + gdim < gu_jobs) __syncthreads();
         }
-        mega_bar(s);
+        if (!mega_bar(s)) return false;
     }
 
     // 4. Down + post_conv (144 tiles across gdim blocks, wave-uniform expert + 2-stage prefetch)
@@ -1416,8 +1463,9 @@ __device__ __forceinline__ void mega_moe(
             }
             if (m_tile + gdim < (width / 16)) __syncthreads();
         }
-        mega_bar(s);
+        if (!mega_bar(s)) return false;
     }
+    return true;
 }
 
 template<bool Looped>
@@ -1428,7 +1476,7 @@ __global__ __launch_bounds__(256) void megakernel_layers(
     __shared__ MegaShared smem;
 
     if (flags & 1u) {
-        mega_embed(ctx, smem, step, 1);
+        if (!mega_embed(ctx, smem, step, 1)) return;
     }
 
     int retained = retained_init;
@@ -1449,23 +1497,23 @@ __global__ __launch_bounds__(256) void megakernel_layers(
             _Float16 * out_f16 = Looped ? s->input_f16[0] : nullptr;
             InklingQ8Act * out_q8 = Looped ? nullptr : s->input_q8[0];
             if (has_attn_read_mq) {
-                mega_depth_read<true>(ctx, smem, retained, s->residual[0], attn_read, gamma, streams,
-                    out_f32, out_f16, out_q8, base_salt + 0);
+                if (!mega_depth_read<true>(ctx, smem, retained, s->residual[0], attn_read, gamma, streams,
+                    out_f32, out_f16, out_q8, base_salt + 0)) return;
             } else {
-                mega_depth_read<false>(ctx, smem, retained, s->residual[0], attn_read, gamma, streams,
-                    out_f32, out_f16, out_q8, base_salt + 1);
+                if (!mega_depth_read<false>(ctx, smem, retained, s->residual[0], attn_read, gamma, streams,
+                    out_f32, out_f16, out_q8, base_salt + 1)) return;
             }
         }
 
         if constexpr (Looped) {
-            mega_loop_controls<0>(ctx, smem, ip, base_salt + 2);
+            if (!mega_loop_controls<0>(ctx, smem, ip, base_salt + 2)) return;
         }
 
-        mega_qkv<Looped>(ctx, smem, ip, local, base_salt + 3);
-        mega_attend(ctx, smem, ip, il, step, chunks, chunk_size, local, undo, base_salt + 4);
+        if (!mega_qkv<Looped>(ctx, smem, ip, local, base_salt + 3)) return;
+        if (!mega_attend(ctx, smem, ip, il, step, chunks, chunk_size, local, undo, base_salt + 4)) return;
 
         const bool new_block = (ip % 6) == 0;
-        mega_o_post_conv(ctx, smem, ip, il, step, new_block, retained, undo, base_salt + 5);
+        if (!mega_o_post_conv(ctx, smem, ip, il, step, new_block, retained, undo, base_salt + 5)) return;
         retained += new_block ? 1 : 0;
 
         {
@@ -1474,15 +1522,15 @@ __global__ __launch_bounds__(256) void megakernel_layers(
             const float * gamma = Looped ? nullptr : ctx->weights.layers[ip].ffn_norm;
             float * out_f32 = Looped ? s->input[3] : nullptr;
             InklingQ8Act * out_q8 = Looped ? nullptr : s->input_q8[3];
-            mega_depth_read<false>(ctx, smem, retained, s->residual[1], ffn_read, gamma, 1,
-                out_f32, s->input_f16[3], out_q8, base_salt + 6);
+            if (!mega_depth_read<false>(ctx, smem, retained, s->residual[1], ffn_read, gamma, 1,
+                out_f32, s->input_f16[3], out_q8, base_salt + 6)) return;
         }
 
         if constexpr (Looped) {
-            mega_loop_controls<1>(ctx, smem, ip, base_salt + 7);
+            if (!mega_loop_controls<1>(ctx, smem, ip, base_salt + 7)) return;
         }
 
-        mega_moe(ctx, smem, ip, il, step, undo, base_salt + 8);
+        if (!mega_moe(ctx, smem, ip, il, step, undo, base_salt + 8)) return;
     }
 
     if (flags & 2u) {
@@ -1499,8 +1547,8 @@ __global__ __launch_bounds__(256) void megakernel_layers(
 
     if (flags & 4u) {
         Scratch * s = ctx->scratch;
-        mega_depth_read<false>(ctx, smem, retained, s->residual[0],
+        if (!mega_depth_read<false>(ctx, smem, retained, s->residual[0],
             ctx->weights.head_read, ctx->weights.head_norm, 1,
-            s->input[0], nullptr, s->input_q8[0], 201);
+            s->input[0], nullptr, s->input_q8[0], 201)) return;
     }
 }

@@ -6,7 +6,7 @@ import gc
 from pathlib import Path
 from statistics import median
 import sys
-from time import perf_counter
+from time import perf_counter, sleep
 
 import numpy as np
 
@@ -80,22 +80,22 @@ def bench_decode_at_pos(
     return out
 
 
-def run_resident(model: Path, hip_bin: Path, gguf_source: Path | None) -> list[dict]:
-    tokens_32k = (SEED_UNIT * (32768 // len(SEED_UNIT)))[:32768]
+def run_resident(model: Path, hip_bin: Path, gguf_source: Path | None, max_resident: int = 131072, kv_type: str = "q8") -> list[dict]:
+    tokens_max = (SEED_UNIT * ((max_resident + len(SEED_UNIT) - 1) // len(SEED_UNIT)))[:max_resident]
     rows = []
 
-    print("\n=== PHASE 1: SHORT CONTEXT RESIDENT (ctx=4096) ===", flush=True)
-    with Decoder(model, 4096, hip_bin, gguf_source) as decoder:
+    print(f"\n=== PHASE 1: SHORT CONTEXT RESIDENT (ctx=4096, kv={kv_type}) ===", flush=True)
+    with Decoder(model, 4096, hip_bin, gguf_source, kv_type=kv_type) as decoder:
         check_vram(decoder, "p1_load")
         decoder.use_prefill_matrix(True)
         decoder.reset()
-        lw = decoder.prefill(tokens_32k[:256], batch=1024)
+        lw = decoder.prefill(tokens_max[:256], batch=512)
         seed_w = int(np.argmax(lw))
         check_vram(decoder, "p1_wide")
         for g in (False, True):
             decoder.reset()
             decoder.use_graph(g)
-            decoder.prefill(tokens_32k[:16], batch=1024)
+            decoder.prefill(tokens_max[:16], batch=512)
             cur = seed_w
             for _ in range(4):
                 cur = decoder.step_argmax(cur)
@@ -105,14 +105,14 @@ def run_resident(model: Path, hip_bin: Path, gguf_source: Path | None) -> list[d
         ctx_word_idx = find_session_fields(sess_addr, 4096, 0)
         words = (C.c_int32 * 16384).from_address(sess_addr)
 
-        for p_len in (16, 256, 1024, 2048):
-            sub = tokens_32k[:p_len]
+        for p_len in (16, 256, 512, 1024, 2048):
+            sub = tokens_max[:p_len]
             pf_times = []
             last_lg = None
             for _ in range(3):
                 decoder.reset()
                 t0 = perf_counter()
-                last_lg = decoder.prefill(sub, batch=1024)
+                last_lg = decoder.prefill(sub, batch=512)
                 pf_times.append(perf_counter() - t0)
             med_pf = median(pf_times)
             seed_t = int(np.argmax(last_lg))
@@ -124,57 +124,70 @@ def run_resident(model: Path, hip_bin: Path, gguf_source: Path | None) -> list[d
                 "chunk": "—",
                 "graph": f"{dres['graph']['tok_s']:.2f} tok/s ({dres['graph']['ms_per_tok']:.2f} ms)",
                 "direct": f"{dres['direct']['tok_s']:.2f} tok/s",
-                "notes": f"Resident (ctx=4096), {free_mib:.0f} MiB free",
+                "notes": f"Resident (ctx=4096, kv={kv_type}), {free_mib:.0f} MiB free",
             }
             rows.append(row)
             print(f"  P={p_len:6d} | pf={row['prefill']} | graph={row['graph']} | dir={row['direct']}", flush=True)
     gc.collect()
 
-    print("\n=== PHASE 2: MEDIUM/32K RESIDENT (ctx=32768) ===", flush=True)
-    with Decoder(model, 32768, hip_bin, gguf_source) as decoder:
+    print(f"\n=== PHASE 2: LONG RESIDENT (ctx={max_resident}, kv={kv_type}) ===", flush=True)
+    with Decoder(model, max_resident, hip_bin, gguf_source, kv_type=kv_type) as decoder:
         check_vram(decoder, "p2_load")
         decoder.use_prefill_matrix(True)
         decoder.reset()
-        decoder.prefill_block(tokens_32k[:256], logits=True)
+        decoder.prefill_block(tokens_max[:256], logits=True)
         check_vram(decoder, "p2_wide")
 
+        checkpoints = tuple(k for k in (4096, 8192, 16384, 32768, 65536, 98304, 131072, 262144) if k <= max_resident)
         decoder.reset()
+        decoder.reserve_kv(max_resident)
         cum_s = 0.0
-        seed_32k = 0
-        pf_32k = {}
-        for start in range(0, 32768, 1024):
-            end = start + 1024
+        seed_end = 0
+        pf_map = {}
+        pos = 0
+        while pos < max_resident:
+            bs = 256 if (sys.platform == "win32" and (max_resident >= 98304 or pos >= 32768)) else 512
+            end = min(max_resident, pos + bs)
+            actual = end - pos
             t0 = perf_counter()
-            lg = decoder.prefill_block(tokens_32k[start:end], logits=(end == 32768))
+            lg = decoder.prefill_block(tokens_max[pos:end], logits=(end == max_resident))
             dt = perf_counter() - t0
+            if dt < 0.010:
+                raise RuntimeError(f"Post-TDR no-op detected during prefill {pos}..{end}: {dt * 1000.0:.2f} ms")
             cum_s += dt
-            if end == 32768:
-                seed_32k = int(np.argmax(lg))
-            if end in (4096, 8192, 16384, 32768):
-                pf_32k[end] = (cum_s, end / cum_s, 1024.0 / dt)
+            if end == max_resident:
+                seed_end = int(np.argmax(lg))
+            if end in checkpoints:
+                pf_map[end] = (cum_s, end / cum_s, actual / dt)
                 print(
-                    f"  PF P={end:6d} | cum={cum_s:6.3f} s ({end / cum_s:7.1f} tok/s) | chunk_1024={1024.0 / dt:7.1f} tok/s",
+                    f"  PF P={end:6d} (bs={actual}) | cum={cum_s:6.3f} s ({end / cum_s:7.1f} tok/s) | chunk={actual / dt:7.1f} tok/s",
                     flush=True,
                 )
+            pos = end
+            if sys.platform == "win32" and max_resident >= 98304 and pos < max_resident:
+                sleep(max(0.030, 0.15 * dt))
+
+        decoder.release_wide()
 
         sess_addr = decoder.handle.value
-        ctx_word_idx = find_session_fields(sess_addr, 32768, 32768)
+        ctx_word_idx = find_session_fields(sess_addr, max_resident, max_resident)
         words = (C.c_int32 * 16384).from_address(sess_addr)
 
-        dec_32k = {}
-        for pos, label_key in ((32640, 32768), (16384, 16384), (8192, 8192), (4096, 4096)):
-            dres = bench_decode_at_pos(decoder, ctx_word_idx, words, pos, seed_32k, steps=64, repeats=2)
-            free_mib = check_vram(decoder, f"p2_{pos}")
-            dec_32k[label_key] = (pos, dres, free_mib)
+        dec_map = {}
+        for key in reversed(checkpoints):
+            pos = (key - 128) if key == max_resident else key
+            dres = bench_decode_at_pos(decoder, ctx_word_idx, words, pos, seed_end, steps=64, repeats=2)
+            free_mib = check_vram(decoder, f"p2_{pos}", min_mib=200.0)
+            dec_map[key] = (pos, dres, free_mib)
             print(
                 f"  DEC P={pos:6d} | graph={dres['graph']['tok_s']:.2f} tok/s ({dres['graph']['ms_per_tok']:.2f} ms) | "
                 f"dir={dres['direct']['tok_s']:.2f} tok/s | free={free_mib:.0f} MiB",
                 flush=True,
             )
 
-        for key in (4096, 8192, 16384, 32768):
-            cum_s, avg_tok, chunk_tok = pf_32k[key]
-            pos, dres, free_mib = dec_32k[key]
+        for key in checkpoints:
+            cum_s, avg_tok, chunk_tok = pf_map[key]
+            pos, dres, free_mib = dec_map[key]
             note_pos = f", dec @ {pos:,}" if pos != key else ""
             rows.append({
                 "prefix": f"{key:,}",
@@ -182,20 +195,20 @@ def run_resident(model: Path, hip_bin: Path, gguf_source: Path | None) -> list[d
                 "chunk": f"{chunk_tok:.1f} tok/s",
                 "graph": f"{dres['graph']['tok_s']:.2f} tok/s ({dres['graph']['ms_per_tok']:.2f} ms)",
                 "direct": f"{dres['direct']['tok_s']:.2f} tok/s",
-                "notes": f"Resident (ctx=32768{note_pos}), {free_mib:.0f} MiB free",
+                "notes": f"Resident (ctx={max_resident}, kv={kv_type}{note_pos}), {free_mib:.0f} MiB free",
             })
     gc.collect()
     return rows
 
 
-def run_long_ring(model: Path, hip_bin: Path, gguf_source: Path | None) -> list[dict]:
+def run_long_ring(model: Path, hip_bin: Path, gguf_source: Path | None, kv_type: str = "q8") -> list[dict]:
     p2048 = (SEED_UNIT * (2048 // len(SEED_UNIT)))[:2048]
     alloc_ctx = 32768
     long_prompts = [4096, 12288, 16384, 24576, 32768, 65536, 131072, 262144]
     rows = []
 
-    print("\n=== LONG-CONTEXT DECODE RING (alloc_ctx=32768, Q8 global KV bandwidth scan) ===", flush=True)
-    with Decoder(model, alloc_ctx, hip_bin, gguf_source) as decoder:
+    print(f"\n=== LONG-CONTEXT DECODE RING (alloc_ctx=32768, {kv_type.upper()} global KV bandwidth scan) ===", flush=True)
+    with Decoder(model, alloc_ctx, hip_bin, gguf_source, kv_type=kv_type) as decoder:
         dll = C.CDLL(str(ROOT / "build" / "inkling_decode.dll"))
         set_skip = getattr(dll, "inkling_decode_set_skip_mask")
         set_skip.argtypes = [I]
@@ -203,6 +216,7 @@ def run_long_ring(model: Path, hip_bin: Path, gguf_source: Path | None) -> list[
 
         decoder.use_graph(False)
         decoder.reset()
+        decoder.reserve_kv(alloc_ctx)
         t_p0 = perf_counter()
         decoder.prefill(p2048)
         t_p1 = perf_counter()
@@ -212,24 +226,28 @@ def run_long_ring(model: Path, hip_bin: Path, gguf_source: Path | None) -> list[
         ctx_word_idx = find_session_fields(sess_addr, alloc_ctx, 2048)
         words = (C.c_int32 * 16384).from_address(sess_addr)
 
-        slots_base = sess_addr + (ctx_word_idx * 4) - (48 * 32)
-        row_bytes = 2048 * 1024 * 2
+        slots_base = sess_addr + (ctx_word_idx * 4) - (48 * 48)
+        page_bytes = 1179648 if kv_type == "q4" else 2129920
+        n_pages = alloc_ctx // 2048
         global_slots = []
         for il in range(48):
-            s_addr = slots_base + il * 32
-            k_ptr = C.c_uint64.from_address(s_addr).value
-            v_ptr = C.c_uint64.from_address(s_addr + 8).value
+            s_addr = slots_base + il * 48
             cap = C.c_int32.from_address(s_addr + 24).value
+            k_pages_ptr = C.c_uint64.from_address(s_addr + 32).value
+            v_pages_ptr = C.c_uint64.from_address(s_addr + 40).value
             if cap == alloc_ctx:
-                global_slots.append((k_ptr, v_ptr))
+                hk = (C.c_uint64 * n_pages)()
+                hv = (C.c_uint64 * n_pages)()
+                decoder.device.call("hipMemcpy", C.byref(hk), P(k_pages_ptr), n_pages * 8, 2)
+                decoder.device.call("hipMemcpy", C.byref(hv), P(v_pages_ptr), n_pages * 8, 2)
+                global_slots.append((list(hk), list(hv)))
         if len(global_slots) != 8:
             raise RuntimeError(f"Expected 8 global KV slots, found {len(global_slots)}")
 
-        for k_ptr, v_ptr in global_slots:
-            for dst_tok in range(2048, alloc_ctx, 2048):
-                off = dst_tok * 1024 * 2
-                decoder.device.call("hipMemcpy", P(k_ptr + off), P(k_ptr), row_bytes, 3)
-                decoder.device.call("hipMemcpy", P(v_ptr + off), P(v_ptr), row_bytes, 3)
+        for k_pages, v_pages in global_slots:
+            for page_idx in range(1, n_pages):
+                decoder.device.call("hipMemcpy", P(k_pages[page_idx]), P(k_pages[0]), page_bytes, 3)
+                decoder.device.call("hipMemcpy", P(v_pages[page_idx]), P(v_pages[0]), page_bytes, 3)
         decoder.device.call("hipStreamSynchronize", decoder.device.stream)
 
         words[ctx_word_idx] = 262208
@@ -285,7 +303,7 @@ def run_long_ring(model: Path, hip_bin: Path, gguf_source: Path | None) -> list[
                     "chunk": "—",
                     "graph": f"{1000.0 / g_ms:.2f} tok/s ({g_ms:.3f} ms)",
                     "direct": f"{1000.0 / d_ms:.2f} tok/s",
-                    "notes": f"Decode-only Q8 ring* (48x Attend: {attn_ms:.3f} ms, Non-Attn: {no_attn_ms:.3f} ms)",
+                    "notes": f"Decode-only {kv_type.upper()} ring* (48x Attend: {attn_ms:.3f} ms, Non-Attn: {no_attn_ms:.3f} ms)",
                 })
     return rows
 
@@ -294,20 +312,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
     parser.add_argument("--mode", choices=("resident", "long-ring", "all"), default="resident")
+    parser.add_argument("--kv-type", choices=("q8", "q4"), default="q8")
+    parser.add_argument(
+        "--max-resident",
+        choices=("32k", "64k", "96k", "128k", "256k", "512k"),
+        default="128k",
+    )
     parser.add_argument("--hip-bin", type=Path, default=HIP_BIN)
     parser.add_argument("--gguf-source", type=Path, default=GGUF_SOURCE)
     args = parser.parse_args()
     if args.model is None:
         parser.error("pass --model <path/to/Inkling-2-Mini-IQ4_NL.gguf> or set INKLING_MODEL")
 
+    res_map = {"32k": 32768, "64k": 65536, "96k": 98304, "128k": 131072, "256k": 262144, "512k": 524288}
     all_rows = []
     if args.mode in ("resident", "all"):
-        all_rows.extend(run_resident(args.model, args.hip_bin, args.gguf_source))
+        all_rows.extend(run_resident(args.model, args.hip_bin, args.gguf_source, res_map[args.max_resident], kv_type=args.kv_type))
     if args.mode in ("long-ring", "all"):
-        all_rows.extend(run_long_ring(args.model, args.hip_bin, args.gguf_source))
+        all_rows.extend(run_long_ring(args.model, args.hip_bin, args.gguf_source, kv_type=args.kv_type))
 
     print("\n=== MARKDOWN SUMMARY ===")
-    print("| Prefix | Prefill | Last 1024-tok Chunk | Decode (HIP Graph) | Decode (Direct) | Notes |")
+    print("| Prefix | Prefill | Last Chunk | Decode (HIP Graph) | Decode (Direct) | Notes |")
     print("|---:|---:|---:|---:|---:|---|")
     for row in all_rows:
         print(f"| {row['prefix']} | {row['prefill']} | {row['chunk']} | {row['graph']} | {row['direct']} | {row['notes']} |")

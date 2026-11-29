@@ -40,8 +40,27 @@ struct alignas(16) IQ4Tile16 {
     uint32_t packed[16][4];
     __half scales[16];
 };
-static_assert(sizeof(IQ4NL) == 18 && sizeof(Q8) == 34);
-static_assert(sizeof(Q8Tile16) == 544 && sizeof(IQ4Tile16) == 288);
+struct NVFP4 {
+    uint8_t d[4];
+    uint8_t qs[32];
+};
+struct alignas(16) NVFP4Tile16 {
+    uint32_t packed[16][4];
+    uint16_t scales[16]; // low byte = UE4M3 d_lo (k=0..15), high byte = UE4M3 d_hi (k=16..31)
+};
+struct Q5K {
+    __half d;
+    __half dmin;
+    uint8_t scales[12];
+    uint8_t qh[32];
+    uint8_t qs[128];
+};
+struct alignas(16) Q5KTile16 {
+    uint32_t packed[16][4];
+    uint2 meta[16]; // .x = 32-bit qh mask (bit l = 5th bit of weight l), .y = Half2{d1, -m1}
+};
+static_assert(sizeof(IQ4NL) == 18 && sizeof(Q8) == 34 && sizeof(NVFP4) == 36 && sizeof(Q5K) == 176);
+static_assert(sizeof(Q8Tile16) == 544 && sizeof(IQ4Tile16) == 288 && sizeof(NVFP4Tile16) == 288 && sizeof(Q5KTile16) == 384);
 
 using Half2 = _Float16 __attribute__((ext_vector_type(2)));
 
@@ -57,6 +76,114 @@ template<>
 struct QuantTraits<IQ4Tile16> {
     static constexpr bool repacked = true;
 };
+template<>
+struct QuantTraits<NVFP4Tile16> {
+    static constexpr bool repacked = true;
+};
+template<>
+struct QuantTraits<Q5KTile16> {
+    static constexpr bool repacked = true;
+};
+
+__device__ __forceinline__ uint32_t q5k_unpack_4(uint32_t nibs, uint32_t qh4) {
+    return (nibs & 0x0f0f0f0fu) | (((qh4 & 0xFu) * 0x02040810u) & 0x10101010u);
+}
+
+struct Ue4m3Lut128 {
+    uint16_t v[128];
+};
+constexpr Ue4m3Lut128 make_ue4m3_lut128_ps(int shift) {
+    Ue4m3Lut128 t{};
+    constexpr uint16_t sub[8] = {0x0000u, 0x1400u, 0x1800u, 0x1A00u, 0x1C00u, 0x1D00u, 0x1E00u, 0x1F00u};
+    auto shift_f16 = [&](uint16_t raw) -> uint16_t {
+        if (raw == 0u || shift <= 0) return raw;
+        const int exp = int((raw >> 10) & 31u);
+        const int ne = exp - shift;
+        if (ne > 0) return static_cast<uint16_t>((ne << 10) | (raw & 0x3FFu));
+        const int rsh = 1 - ne;
+        return (rsh < 11) ? static_cast<uint16_t>((0x400u | (raw & 0x3FFu)) >> rsh) : 0u;
+    };
+    for (uint32_t i = 0; i < 8; ++i) t.v[i] = shift_f16(sub[i]);
+    for (uint32_t i = 8; i < 127; ++i) t.v[i] = shift_f16(static_cast<uint16_t>((i + 0x38u) << 7));
+    t.v[127] = 0x0000u;
+    return t;
+}
+__device__ __constant__ Ue4m3Lut128 k_ue4m3_f16_lut = make_ue4m3_lut128_ps(0);
+__device__ __constant__ Ue4m3Lut128 k_ue4m3_f16_lut_ps5 = make_ue4m3_lut128_ps(5);
+
+// Direct FP16 high-byte lookup for NVFP4 (E2M1 x 2): {0,1,2,3,4,6,8,12} all have FP16 low byte == 0x00
+// and high bytes {0x00,0x3C,0x40,0x42,0x44,0x46,0x48,0x4A}, sign bit in bit 3 -> 0x80 via << 4.
+__device__ __forceinline__ uint2 nvfp4_4_to_f16x4(uint32_t n4, Half2 sc2) {
+    const uint32_t hi4 = __builtin_amdgcn_perm(0x4A484644u, 0x42403C00u, n4 & 0x07070707u)
+                       | ((n4 & 0x08080808u) << 4);
+    const uint32_t p01 = __builtin_amdgcn_perm(hi4, 0u, 0x050c040cu);
+    const uint32_t p23 = __builtin_amdgcn_perm(hi4, 0u, 0x070c060cu);
+    Half2 h01, h23;
+    __builtin_memcpy(&h01, &p01, 4);
+    __builtin_memcpy(&h23, &p23, 4);
+    h01 = h01 * sc2;
+    h23 = h23 * sc2;
+    uint2 out;
+    __builtin_memcpy(&out.x, &h01, 4);
+    __builtin_memcpy(&out.y, &h23, 4);
+    return out;
+}
+
+template<int SHIFT_EXP>
+__device__ __forceinline__ _Float16 ue4m3_lut_f16(uint32_t x) {
+    const uint16_t h16 = (SHIFT_EXP == 5)
+        ? k_ue4m3_f16_lut_ps5.v[x & 0x7Fu]
+        : k_ue4m3_f16_lut.v[x & 0x7Fu];
+    _Float16 out;
+    __builtin_memcpy(&out, &h16, 2);
+    if constexpr (SHIFT_EXP > 0 && SHIFT_EXP != 5) {
+        return out * static_cast<_Float16>(1.0f / float(1 << SHIFT_EXP));
+    }
+    return out;
+}
+
+__device__ __forceinline__ _Float16 ue4m3_to_f16(uint32_t x) {
+    const uint32_t u = x & 0x7Fu;
+    const uint32_t norm = (u == 127u) ? 0u : ((u + 0x38u) << 7);
+    const uint32_t sub = __builtin_amdgcn_perm(0x1F1E1D1Cu, 0x1A181400u, (u & 7u) << 8);
+    const uint16_t h16 = static_cast<uint16_t>((u < 8u) ? sub : norm);
+    _Float16 out;
+    __builtin_memcpy(&out, &h16, 2);
+    return out;
+}
+
+template<int SHIFT_EXP>
+__device__ __forceinline__ _Float16 ue4m3_to_f16_ps(uint32_t x) {
+    const _Float16 out = ue4m3_to_f16(x);
+    if constexpr (SHIFT_EXP > 0) return out * static_cast<_Float16>(1.0f / float(1 << SHIFT_EXP));
+    return out;
+}
+
+__device__ __forceinline__ float ue4m3_to_f32(uint32_t x) {
+    return float(ue4m3_to_f16(x));
+}
+
+__device__ __forceinline__ int nvfp4_lookup_register(unsigned code) {
+    const uint32_t lo = (code & 8) ? 0xfdfeff00u : 0x03020100u;
+    const uint32_t hi = (code & 8) ? 0xf4f8fafcu : 0x0c080604u;
+    return int(int8_t(__builtin_amdgcn_perm(hi, lo, code & 7)));
+}
+
+__device__ __forceinline__ uint32_t nvfp4_lookup_4(uint32_t n4) {
+    const uint32_t sel = n4 & 0x07070707u;
+    const uint32_t r_pos = __builtin_amdgcn_perm(0x0c080604u, 0x03020100u, sel);
+    const uint32_t r_neg = __builtin_amdgcn_perm(0xf4f8fafcu, 0xfdfeff00u, sel);
+    const uint32_t mask = __builtin_amdgcn_perm(0xffffffffu, 0u, (n4 >> 1) & 0x04040404u);
+    return (r_neg & mask) | (r_pos & ~mask);
+}
+
+__device__ __forceinline__ uint32_t nvfp4_lookup_4_u8(uint32_t n4) {
+    const uint32_t sel = n4 & 0x07070707u;
+    const uint32_t r_pos = __builtin_amdgcn_perm(0x8c888684u, 0x83828180u, sel);
+    const uint32_t r_neg = __builtin_amdgcn_perm(0x74787a7cu, 0x7d7e7f80u, sel);
+    const uint32_t mask = __builtin_amdgcn_perm(0xffffffffu, 0u, (n4 >> 1) & 0x04040404u);
+    return (r_neg & mask) | (r_pos & ~mask);
+}
 
 __device__ __forceinline__ int iq4_lookup_register(unsigned code) {
     const uint32_t lo = (code & 8) ? 0x26190d01u : 0xbfad9881u;
@@ -213,16 +340,47 @@ struct IQ4TileCoopRaw {
     uint2 p2;
     __half sc;
 };
+struct NVFP4TileCoopRaw {
+    uint2 p2;
+    uint16_t sc_pair;
+};
+struct Q5KTileCoopRaw {
+    uint2 p2;
+    uint32_t qh_pair;
+    uint32_t dm;
+};
 
 template<class TileQuant> struct TileCoopRawSelector;
 template<> struct TileCoopRawSelector<Q8Tile16> { using type = Q8TileHalfRaw; };
 template<> struct TileCoopRawSelector<IQ4Tile16> { using type = IQ4TileCoopRaw; };
+template<> struct TileCoopRawSelector<NVFP4Tile16> { using type = NVFP4TileCoopRaw; };
+template<> struct TileCoopRawSelector<Q5KTile16> { using type = Q5KTileCoopRaw; };
 
 __device__ __forceinline__ IQ4TileCoopRaw load_coop_b(
         const IQ4Tile16 & tile, int r, int half_wave) {
     return {
         *reinterpret_cast<const uint2 *>(&tile.packed[r][half_wave * 2]),
         tile.scales[r]
+    };
+}
+
+__device__ __forceinline__ NVFP4TileCoopRaw load_coop_b(
+        const NVFP4Tile16 & tile, int r, int half_wave) {
+    return {
+        *reinterpret_cast<const uint2 *>(&tile.packed[r][half_wave * 2]),
+        tile.scales[r]
+    };
+}
+
+__device__ __forceinline__ Q5KTileCoopRaw load_coop_b(
+        const Q5KTile16 & tile, int r, int half_wave) {
+    const uint2 m = tile.meta[r];
+    const uint32_t sh = static_cast<uint32_t>(half_wave) * 8u;
+    const uint32_t qh_pair = ((m.x >> sh) & 0xFFu) | (((m.x >> (16u + sh)) & 0xFFu) << 8);
+    return {
+        *reinterpret_cast<const uint2 *>(&tile.packed[r][half_wave * 2]),
+        qh_pair,
+        m.y
     };
 }
 
@@ -239,6 +397,22 @@ __device__ __forceinline__ int coop_b_c8_hi(const IQ4TileCoopRaw &, int half_wav
     return 2 + half_wave;
 }
 
+__device__ __forceinline__ int coop_b_c8_lo(const NVFP4TileCoopRaw &, int half_wave) {
+    return half_wave;
+}
+
+__device__ __forceinline__ int coop_b_c8_hi(const NVFP4TileCoopRaw &, int half_wave) {
+    return 2 + half_wave;
+}
+
+__device__ __forceinline__ int coop_b_c8_lo(const Q5KTileCoopRaw &, int half_wave) {
+    return half_wave;
+}
+
+__device__ __forceinline__ int coop_b_c8_hi(const Q5KTileCoopRaw &, int half_wave) {
+    return 2 + half_wave;
+}
+
 __device__ __forceinline__ int coop_b_c8_lo(const Q8TileHalfRaw &, int half_wave) {
     return half_wave * 2;
 }
@@ -251,16 +425,52 @@ __device__ __forceinline__ uint4 unpack_coop_b_lo(const IQ4TileCoopRaw & raw) {
     const _Float16 h = static_cast<_Float16>(raw.sc);
     const Half2 sc2{h, h};
     return inkling_u8x8_to_u4(
-        iq4_lookup_4_u8(raw.p2.x & 0x0f0f0f0fu),
-        iq4_lookup_4_u8(raw.p2.y & 0x0f0f0f0fu), sc2);
+        iq4_lookup_4_u8(raw.p2.x),
+        iq4_lookup_4_u8(raw.p2.y), sc2);
 }
 
 __device__ __forceinline__ uint4 unpack_coop_b_hi(const IQ4TileCoopRaw & raw) {
     const _Float16 h = static_cast<_Float16>(raw.sc);
     const Half2 sc2{h, h};
     return inkling_u8x8_to_u4(
-        iq4_lookup_4_u8((raw.p2.x >> 4) & 0x0f0f0f0fu),
-        iq4_lookup_4_u8((raw.p2.y >> 4) & 0x0f0f0f0fu), sc2);
+        iq4_lookup_4_u8(raw.p2.x >> 4),
+        iq4_lookup_4_u8(raw.p2.y >> 4), sc2);
+}
+
+__device__ __forceinline__ uint4 unpack_coop_b_lo(const NVFP4TileCoopRaw & raw) {
+    const _Float16 h = ue4m3_to_f16(raw.sc_pair & 0xFFu);
+    const Half2 sc2{h, h};
+    const uint2 a = nvfp4_4_to_f16x4(raw.p2.x, sc2);
+    const uint2 b = nvfp4_4_to_f16x4(raw.p2.y, sc2);
+    return uint4{a.x, a.y, b.x, b.y};
+}
+
+__device__ __forceinline__ uint4 unpack_coop_b_hi(const NVFP4TileCoopRaw & raw) {
+    const _Float16 h = ue4m3_to_f16(raw.sc_pair >> 8);
+    const Half2 sc2{h, h};
+    const uint2 a = nvfp4_4_to_f16x4(raw.p2.x >> 4, sc2);
+    const uint2 b = nvfp4_4_to_f16x4(raw.p2.y >> 4, sc2);
+    return uint4{a.x, a.y, b.x, b.y};
+}
+
+__device__ __forceinline__ uint4 unpack_coop_b_lo(const Q5KTileCoopRaw & raw) {
+    Half2 dm_v;
+    __builtin_memcpy(&dm_v, &raw.dm, 4);
+    const Half2 d2{dm_v[0], dm_v[0]};
+    const Half2 neg_m2{dm_v[1], dm_v[1]};
+    return inkling_q5x8_to_u4(
+        q5k_unpack_4(raw.p2.x, raw.qh_pair),
+        q5k_unpack_4(raw.p2.y, raw.qh_pair >> 4), d2, neg_m2);
+}
+
+__device__ __forceinline__ uint4 unpack_coop_b_hi(const Q5KTileCoopRaw & raw) {
+    Half2 dm_v;
+    __builtin_memcpy(&dm_v, &raw.dm, 4);
+    const Half2 d2{dm_v[0], dm_v[0]};
+    const Half2 neg_m2{dm_v[1], dm_v[1]};
+    return inkling_q5x8_to_u4(
+        q5k_unpack_4(raw.p2.x >> 4, raw.qh_pair >> 8),
+        q5k_unpack_4(raw.p2.y >> 4, raw.qh_pair >> 12), d2, neg_m2);
 }
 
 __device__ __forceinline__ uint4 unpack_coop_b_lo(const Q8TileHalfRaw & raw) {
@@ -273,6 +483,34 @@ __device__ __forceinline__ uint4 unpack_coop_b_hi(const Q8TileHalfRaw & raw) {
     const _Float16 h = static_cast<_Float16>(raw.sc);
     const Half2 sc2{h, h};
     return inkling_u8x8_to_u4(raw.v.z ^ 0x80808080u, raw.v.w ^ 0x80808080u, sc2);
+}
+
+template<int SHIFT_EXP>
+__device__ __forceinline__ uint4 unpack_coop_b_lo_ps(const NVFP4TileCoopRaw & raw) {
+    const _Float16 h = ue4m3_lut_f16<SHIFT_EXP>(raw.sc_pair & 0xFFu);
+    const Half2 sc2{h, h};
+    const uint2 a = nvfp4_4_to_f16x4(raw.p2.x, sc2);
+    const uint2 b = nvfp4_4_to_f16x4(raw.p2.y, sc2);
+    return uint4{a.x, a.y, b.x, b.y};
+}
+
+template<int SHIFT_EXP>
+__device__ __forceinline__ uint4 unpack_coop_b_hi_ps(const NVFP4TileCoopRaw & raw) {
+    const _Float16 h = ue4m3_lut_f16<SHIFT_EXP>(raw.sc_pair >> 8);
+    const Half2 sc2{h, h};
+    const uint2 a = nvfp4_4_to_f16x4(raw.p2.x >> 4, sc2);
+    const uint2 b = nvfp4_4_to_f16x4(raw.p2.y >> 4, sc2);
+    return uint4{a.x, a.y, b.x, b.y};
+}
+
+template<int SHIFT_EXP, class Raw>
+__device__ __forceinline__ uint4 unpack_coop_b_lo_ps(const Raw & raw) {
+    return unpack_coop_b_lo(raw);
+}
+
+template<int SHIFT_EXP, class Raw>
+__device__ __forceinline__ uint4 unpack_coop_b_hi_ps(const Raw & raw) {
+    return unpack_coop_b_hi(raw);
 }
 
 __device__ __forceinline__ void lds_sync() {
@@ -491,6 +729,101 @@ __global__ __launch_bounds__(128) void repack_iq4_expert_tiles(
         out.scales[r] = __float2half(0.0f);
         #pragma unroll
         for (int w = 0; w < 4; ++w) out.packed[r][w] = 0;
+    }
+}
+
+__global__ __launch_bounds__(128) void repack_nvfp4_expert_tiles(
+        const NVFP4 * src, NVFP4Tile16 * dst, int rows, int k_blocks, int m_tiles) {
+    const int r = threadIdx.x;
+    const int kb = blockIdx.x * 8 + threadIdx.y;
+    if (kb >= k_blocks) return;
+    const int m_tile = blockIdx.y;
+    const int expert = blockIdx.z;
+    const int row = m_tile * 16 + r;
+    NVFP4Tile16 & out = dst[(size_t(expert) * m_tiles + m_tile) * k_blocks + kb];
+    if (row < rows) {
+        const int nv_blocks = k_blocks >> 1;
+        const int nv_b = kb >> 1;
+        const int half_b = kb & 1;
+        const NVFP4 & s = src[(size_t(expert) * rows + row) * nv_blocks + nv_b];
+        const int s0 = half_b * 2;
+        const int s1 = s0 + 1;
+        out.scales[r] = uint16_t(s.d[s0]) | (uint16_t(s.d[s1]) << 8);
+        const uint8_t * q0 = &s.qs[s0 * 8];
+        const uint8_t * q1 = &s.qs[s1 * 8];
+        uint8_t p[16];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            p[j]     = (q0[j] & 0x0Fu) | ((q1[j] & 0x0Fu) << 4);
+            p[j + 8] = (q0[j] >> 4)    | (q1[j] & 0xF0u);
+        }
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            out.packed[r][w] = uint32_t(p[4 * w + 0])
+                | (uint32_t(p[4 * w + 1]) << 8)
+                | (uint32_t(p[4 * w + 2]) << 16)
+                | (uint32_t(p[4 * w + 3]) << 24);
+        }
+    } else {
+        out.scales[r] = 0u;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) out.packed[r][w] = 0u;
+    }
+}
+
+__global__ __launch_bounds__(128) void repack_q5k_expert_tiles(
+        const Q5K * src, Q5KTile16 * dst, int rows, int k_blocks, int m_tiles) {
+    const int r = threadIdx.x;
+    const int kb = blockIdx.x * 8 + threadIdx.y;
+    if (kb >= k_blocks) return;
+    const int m_tile = blockIdx.y;
+    const int expert = blockIdx.z;
+    const int row = m_tile * 16 + r;
+    Q5KTile16 & out = dst[(size_t(expert) * m_tiles + m_tile) * k_blocks + kb];
+    if (row < rows) {
+        const int sb_count = k_blocks >> 3;
+        const int sb = kb >> 3;
+        const int sub = kb & 7;
+        const Q5K & blk = src[(size_t(expert) * rows + row) * sb_count + sb];
+        uint8_t sc, m;
+        if (sub < 4) {
+            sc = blk.scales[sub] & 63u;
+            m  = blk.scales[sub + 4] & 63u;
+        } else {
+            sc = (blk.scales[sub + 4] & 0x0Fu) | ((blk.scales[sub - 4] >> 6) << 4);
+            m  = (blk.scales[sub + 4] >> 4)    | ((blk.scales[sub] >> 6) << 4);
+        }
+        const float d1 = __half2float(blk.d) * float(sc);
+        const float m1 = __half2float(blk.dmin) * float(m);
+        const int j_pair = sub >> 1;
+        const int is_hi = sub & 1;
+        const uint8_t u_bit = uint8_t(1u << sub);
+        const uint8_t * ql = &blk.qs[j_pair * 32];
+        uint8_t p[16];
+        uint32_t qh_word = 0u;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t q4_lo = is_hi ? (ql[j] >> 4) : (ql[j] & 0x0Fu);
+            const uint8_t q4_hi = is_hi ? (ql[j + 16] >> 4) : (ql[j + 16] & 0x0Fu);
+            p[j] = uint8_t(q4_lo | (q4_hi << 4));
+            if (blk.qh[j] & u_bit) qh_word |= (1u << j);
+            if (blk.qh[j + 16] & u_bit) qh_word |= (1u << (j + 16));
+        }
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            out.packed[r][w] = uint32_t(p[4 * w + 0])
+                | (uint32_t(p[4 * w + 1]) << 8)
+                | (uint32_t(p[4 * w + 2]) << 16)
+                | (uint32_t(p[4 * w + 3]) << 24);
+        }
+        const Half2 dm_v{static_cast<_Float16>(d1), static_cast<_Float16>(-m1)};
+        uint32_t dm_word;
+        __builtin_memcpy(&dm_word, &dm_v, 4);
+        out.meta[r] = make_uint2(qh_word, dm_word);
+    } else {
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) out.packed[r][w] = 0u;
+        out.meta[r] = make_uint2(0u, 0u);
     }
 }
 
@@ -765,18 +1098,28 @@ __global__ __launch_bounds__(128) void reduce_routes(const float * outputs, cons
     reinterpret_cast<float4 *>(output + size_t(token) * width)[col4] = sum;
 }
 
-__global__ __launch_bounds__(96) void reduce_routes_f16(
+__global__ __launch_bounds__(288) void reduce_routes_f16(
         const _Float16 * outputs, const float * coefficients, float * output) {
-    const int col8 = blockIdx.x * 96 + threadIdx.x;
-    const int token = blockIdx.y;
+    const int col8 = threadIdx.x;
+    const int token = blockIdx.x;
     const int first_job = token * routes;
+    __shared__ float sc[routes];
+    if (threadIdx.x < routes) {
+        sc[threadIdx.x] = coefficients[first_job + threadIdx.x];
+    }
+    lds_sync();
     float4 sum0{0.0f, 0.0f, 0.0f, 0.0f};
     float4 sum1{0.0f, 0.0f, 0.0f, 0.0f};
     #pragma unroll
     for (int route = 0; route < routes; ++route) {
         const int job = first_job + route;
-        const float c = coefficients[job];
+        const float c = sc[route];
+#if defined(__HIP_DEVICE_COMPILE__)
+        using U32x4 = uint32_t __attribute__((ext_vector_type(4)));
+        const U32x4 raw = __builtin_nontemporal_load(reinterpret_cast<const U32x4 *>(outputs + size_t(job) * width) + col8);
+#else
         const uint4 raw = reinterpret_cast<const uint4 *>(outputs + size_t(job) * width)[col8];
+#endif
         struct { Half2 h0, h1, h2, h3; } p;
         __builtin_memcpy(&p, &raw, 16);
         sum0.x = fmaf(c, float(p.h0[0]), sum0.x);
@@ -993,6 +1336,81 @@ __global__ __launch_bounds__(128) void router_logits_wmma_f16_64x64(
                     logits[size_t(t) * expert_count + expert] = acc[bm][bn][i];
                 }
             }
+        }
+    }
+}
+
+__global__ __launch_bounds__(128) void router_logits_wmma_f16_32x32(
+        const _Float16 * __restrict__ weights, const _Float16 * __restrict__ input_f16,
+        int tokens, float * __restrict__ logits, int * __restrict__ sizes) {
+    if (sizes && blockIdx.x == 0 && blockIdx.y == 0) {
+        sizes[threadIdx.x] = 0;
+    }
+    const int m0 = blockIdx.x * 32;
+    const int first = blockIdx.y * 32;
+    const int wave_id = threadIdx.x >> 5;
+    const int wave_m = wave_id >> 1;
+    const int wave_n = wave_id & 1;
+    const int lane = threadIdx.x & 31;
+    const int a_lane = lane & 15;
+    const int half_wave = lane >> 4;
+
+    alignas(16) __shared__ _Float16 As[32][32];
+    alignas(16) __shared__ _Float16 Bs[32][32];
+
+    const int r = threadIdx.x >> 2;
+    const int c8 = threadIdx.x & 3;
+    const int col = (c8 ^ ((r >> 1) & 3)) * 8;
+    const int t = first + r;
+    const _Float16 * const a_src = (t < tokens) ? (input_f16 + size_t(t) * width + c8 * 8) : nullptr;
+    const _Float16 * const b_src = weights + size_t(m0 + r) * width + c8 * 8;
+
+    auto load_step = [&](int k0, uint4 & a_val, uint4 & b_val) {
+        a_val = a_src ? *reinterpret_cast<const uint4 *>(a_src + k0) : uint4{0u, 0u, 0u, 0u};
+        b_val = *reinterpret_cast<const uint4 *>(b_src + k0);
+    };
+    auto store_step = [&](const uint4 & a_val, const uint4 & b_val) {
+        *reinterpret_cast<uint4 *>(&As[r][col]) = a_val;
+        *reinterpret_cast<uint4 *>(&Bs[r][col]) = b_val;
+    };
+
+    {
+        uint4 a0{}, b0{};
+        load_step(0, a0, b0);
+        store_step(a0, b0);
+    }
+    lds_sync();
+
+    InklingAccumulator acc{};
+    auto compute_k32 = [&]() {
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk += 16) {
+            const auto a_frag = inkling_load_frag_swz32(As, wave_n * 16 + a_lane, kk);
+            const auto b_frag = inkling_load_frag_swz32(Bs, wave_m * 16 + a_lane, kk);
+            acc = inkling_wmma_mma(a_frag, b_frag, acc);
+#if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_sched_barrier(0);
+#endif
+        }
+    };
+
+    #pragma nounroll
+    for (int k0 = 0; k0 + 32 < width; k0 += 32) {
+        uint4 a_nxt{}, b_nxt{};
+        load_step(k0 + 32, a_nxt, b_nxt);
+        compute_k32();
+        lds_sync();
+        store_step(a_nxt, b_nxt);
+        lds_sync();
+    }
+    compute_k32();
+
+    const int expert = m0 + wave_m * 16 + a_lane;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int tok = first + wave_n * 16 + 2 * i + half_wave;
+        if (tok < tokens) {
+            logits[size_t(tok) * expert_count + expert] = acc[i];
         }
     }
 }
@@ -2116,7 +2534,7 @@ __device__ __forceinline__ void expert_next_depth_read_coop72_dev(
     constexpr int q_count = MultiQuery ? 3 : 1;
     const int kb = blockIdx.x;
     uint32_t * __restrict__ arrive = nr->done_counter;
-    uint32_t * __restrict__ sense = nr->done_tile;
+    uint32_t * __restrict__ sense = nr->done_sense ? nr->done_sense : nr->done_tile;
 
     const int wave_id = readfirst_i(threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -2182,7 +2600,7 @@ __device__ __forceinline__ void expert_next_depth_read_coop72_dev(
                 }
             }
         }
-        inkling_grid_barrier(arrive, sense, 72u);
+        if (!inkling_grid_barrier(arrive, sense, 72u)) return;
     } else {
         for (int r = wave_id; r < row_count; r += NumWaves) {
             float v;
@@ -2207,7 +2625,7 @@ __device__ __forceinline__ void expert_next_depth_read_coop72_dev(
                 }
             }
         }
-        inkling_grid_barrier(arrive, sense, 72u);
+        if (!inkling_grid_barrier(arrive, sense, 72u)) return;
 
         for (int r = wave_id; r < row_count; r += NumWaves) {
             const float * __restrict__ sq_row = dr_sq + r * 72;
@@ -2248,7 +2666,7 @@ __device__ __forceinline__ void expert_next_depth_read_coop72_dev(
             const float sq_out = wave_sum_dpp32(a * a);
             if (lane == 0) dr_out_sq[q * 72 + kb] = sq_out;
         }
-        inkling_grid_barrier(arrive, sense, 72u);
+        if (!inkling_grid_barrier(arrive, sense, 72u)) return;
     }
 
     if (wave_id < eff_streams) {
@@ -2525,7 +2943,7 @@ __device__ __forceinline__ void expert_next_depth_read_coop144_dev(
     constexpr int q_count = MultiQuery ? 3 : 1;
     const int m_tile = blockIdx.x;
     uint32_t * __restrict__ arrive = nr->done_counter;
-    uint32_t * __restrict__ sense = nr->done_tile;
+    uint32_t * __restrict__ sense = nr->done_sense ? nr->done_sense : nr->done_tile;
 
     lds_sync();
 
@@ -2574,7 +2992,7 @@ __device__ __forceinline__ void expert_next_depth_read_coop144_dev(
                 }
             }
         }
-        inkling_grid_barrier(arrive, sense, 144u);
+        if (!inkling_grid_barrier(arrive, sense, 144u)) return;
     } else {
         if (wave_id < row_count) {
             float v = 0.0f;
@@ -2608,7 +3026,7 @@ __device__ __forceinline__ void expert_next_depth_read_coop144_dev(
                 }
             }
         }
-        inkling_grid_barrier(arrive, sense, 144u);
+        if (!inkling_grid_barrier(arrive, sense, 144u)) return;
 
         if (wave_id < row_count) {
             const float * __restrict__ sq_row = dr_sq + wave_id * 144;
@@ -2652,7 +3070,7 @@ __device__ __forceinline__ void expert_next_depth_read_coop144_dev(
             const float sq_out = wave_sum_dpp32(a * a);
             if (lane == 0) dr_out_sq[q * 144 + m_tile] = sq_out;
         }
-        inkling_grid_barrier(arrive, sense, 144u);
+        if (!inkling_grid_barrier(arrive, sense, 144u)) return;
     }
 
     if (m_tile < 72 && wave_id < eff_streams) {
@@ -2947,6 +3365,67 @@ __global__ __launch_bounds__(128) void router_wide(
     }
 }
 
+__global__ __launch_bounds__(128) void router_wide_scatter(
+        const float * logits, const float * bias, int tokens,
+        int * ids, float * coefficients, int * jobs, int * sizes) {
+    const int wave_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int token = blockIdx.x * 4 + wave_id;
+    if (token >= tokens) return;
+
+    float p[4], sc[4];
+    const float * tok_logits = logits + size_t(token) * expert_count;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int e = lane + k * 32;
+        const float v = 1.0f / (1.0f + expf(-tok_logits[e]));
+        p[k] = v;
+        sc[k] = v + bias[e];
+    }
+
+    float sel_p[routes];
+    float total = 0.0f;
+    for (int rank = 0; rank < routes; ++rank) {
+        float best_sc = sc[0];
+        int best_id = lane;
+        #pragma unroll
+        for (int k = 1; k < 4; ++k) {
+            const int e = lane + k * 32;
+            if (sc[k] > best_sc || (sc[k] == best_sc && e < best_id)) {
+                best_sc = sc[k];
+                best_id = e;
+            }
+        }
+        #pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            const float other_sc = __shfl_xor(best_sc, delta, 32);
+            const int other_id = __shfl_xor(best_id, delta, 32);
+            if (other_sc > best_sc || (other_sc == best_sc && other_id < best_id)) {
+                best_sc = other_sc;
+                best_id = other_id;
+            }
+        }
+        const int win_lane = best_id & 31;
+        const int win_k = best_id >> 5;
+        const float win_p = __shfl(p[win_k], win_lane, 32);
+        if (lane == win_lane) sc[win_k] = -INFINITY;
+        if (lane == 0) {
+            ids[size_t(token) * routes + rank] = best_id;
+            sel_p[rank] = win_p;
+            total += win_p;
+            const int pos = atomicAdd(&sizes[best_id], 1);
+            jobs[size_t(best_id) * tokens + pos] = token * routes + rank;
+        }
+    }
+    if (lane == 0) {
+        total += 1e-20f;
+        #pragma unroll
+        for (int rank = 0; rank < routes; ++rank) {
+            coefficients[size_t(token) * routes + rank] = (sel_p[rank] / total) * 8.0f;
+        }
+    }
+}
+
 __global__ __launch_bounds__(256) void pack_expert_jobs(const int * routes_by_job, int tokens, int * jobs, int * sizes) {
     const int expert = blockIdx.x;
     const int wave_id = threadIdx.x >> 5;
@@ -3169,34 +3648,34 @@ __global__ __launch_bounds__(128) void build_expert_work_tri(int tokens, const i
     }
 }
 
-__global__ __launch_bounds__(128) void build_expert_work_duo(int /*tokens*/, const int * /*jobs*/,
-        const int * sizes, ExpertTile * tiles128, int cap128, ExpertTile * tiles32, int cap32) {
+__global__ __launch_bounds__(128) void build_expert_work_duo16(int /*tokens*/, const int * /*jobs*/,
+        const int * sizes, ExpertTile * tiles128, int cap128,
+        ExpertTile * tiles32, int cap32, ExpertTile * tiles16, int cap16) {
     const int expert = threadIdx.x;
     __shared__ int p128[128];
-    __shared__ int p64[128];
     __shared__ int p32[128];
+    __shared__ int p16[128];
     const int count = sizes[expert];
-    const int n128 = (count >= 97) ? ((count + 31) / 128) : 0;
-    const int rem = count - n128 * 128;
-    const int n64 = (rem > 32) ? 1 : 0;
-    const int rem32 = rem - n64 * 64;
-    const int n32 = (rem32 > 0) ? 1 : 0;
+    const int n128_full = count / 128;
+    const int rem = count - n128_full * 128;
+    const int n128 = n128_full + ((rem > 32) ? 1 : 0);
+    const int n32 = (rem > 16 && rem <= 32) ? 1 : 0;
+    const int n16 = (rem > 0 && rem <= 16) ? 1 : 0;
     p128[expert] = n128;
-    p64[expert] = n64;
     p32[expert] = n32;
+    p16[expert] = n16;
     lds_sync();
     for (int offset = 1; offset < 128; offset *= 2) {
         const int prev128 = expert >= offset ? p128[expert - offset] : 0;
-        const int prev64 = expert >= offset ? p64[expert - offset] : 0;
         const int prev32 = expert >= offset ? p32[expert - offset] : 0;
+        const int prev16 = expert >= offset ? p16[expert - offset] : 0;
         lds_sync();
         p128[expert] += prev128;
-        p64[expert] += prev64;
         p32[expert] += prev32;
+        p16[expert] += prev16;
         lds_sync();
     }
     const int total128 = p128[127];
-    const int total128_64 = total128 + p64[127];
     if (n128 > 0) {
         int slot = expert ? p128[expert - 1] : 0;
         for (int k = 0; k < n128; ++k) {
@@ -3204,21 +3683,311 @@ __global__ __launch_bounds__(128) void build_expert_work_duo(int /*tokens*/, con
             tiles128[slot++] = ExpertTile{expert, first_job, min(count - first_job, 128)};
         }
     }
-    if (n64 > 0) {
-        const int slot = total128 + (expert ? p64[expert - 1] : 0);
-        tiles128[slot] = ExpertTile{expert, n128 * 128, min(rem, 64)};
+    if (n32 > 0) {
+        const int slot = expert ? p32[expert - 1] : 0;
+        tiles32[slot] = ExpertTile{expert, n128_full * 128, rem};
+    }
+    if (n16 > 0) {
+        const int slot = expert ? p16[expert - 1] : 0;
+        tiles16[slot] = ExpertTile{expert, n128_full * 128, rem};
+    }
+    for (int i = total128 + expert; i < cap128; i += 128) {
+        tiles128[i] = ExpertTile{-1, 0, 0};
+    }
+    for (int i = p32[127] + expert; i < cap32; i += 128) {
+        tiles32[i] = ExpertTile{-1, 0, 0};
+    }
+    for (int i = p16[127] + expert; i < cap16; i += 128) {
+        tiles16[i] = ExpertTile{-1, 0, 0};
+    }
+}
+
+__global__ __launch_bounds__(128) void build_expert_work_dyn192(int /*tokens*/, const int * /*jobs*/,
+        const int * sizes, ExpertTile * tiles192, int cap192, ExpertTile * tiles32, int cap32,
+        uint32_t * dyn_meta) {
+    const int expert = threadIdx.x;
+    __shared__ int p_full[128];
+    __shared__ int p_big[128];
+    __shared__ int p_med[128];
+    __shared__ int p_sml[128];
+    __shared__ int p_32[128];
+    __shared__ int p_sz[128];
+    const int count = sizes[expert];
+    const int n_full = count / 192;
+    const int rem = count - n_full * 192;
+    const int n_big = (rem > 128) ? 1 : 0;
+    const int n_med = (rem > 64 && rem <= 128) ? 1 : 0;
+    const int n_sml = (rem > 32 && rem <= 64) ? 1 : 0;
+    const int n_32  = (rem > 0 && rem <= 32) ? 1 : 0;
+    p_full[expert] = n_full;
+    p_big[expert]  = n_big;
+    p_med[expert]  = n_med;
+    p_sml[expert]  = n_sml;
+    p_32[expert]   = n_32;
+    p_sz[expert]   = count;
+    lds_sync();
+    for (int offset = 1; offset < 128; offset *= 2) {
+        const int a = expert >= offset ? p_full[expert - offset] : 0;
+        const int b = expert >= offset ? p_big[expert - offset] : 0;
+        const int c = expert >= offset ? p_med[expert - offset] : 0;
+        const int d = expert >= offset ? p_sml[expert - offset] : 0;
+        const int e = expert >= offset ? p_32[expert - offset] : 0;
+        const int f = expert >= offset ? p_sz[expert - offset] : 0;
+        lds_sync();
+        p_full[expert] += a;
+        p_big[expert]  += b;
+        p_med[expert]  += c;
+        p_sml[expert]  += d;
+        p_32[expert]   += e;
+        p_sz[expert]   += f;
+        lds_sync();
+    }
+    dyn_meta[4 + expert] = uint32_t(expert ? p_sz[expert - 1] : 0);
+    const int off_big = p_full[127];
+    const int off_med = off_big + p_big[127];
+    const int off_sml = off_med + p_med[127];
+    const int total192 = off_sml + p_sml[127];
+    const int total32 = p_32[127];
+    if (n_full > 0) {
+        int slot = expert ? p_full[expert - 1] : 0;
+        for (int k = 0; k < n_full; ++k) {
+            tiles192[slot++] = ExpertTile{expert, k * 192, 192};
+        }
+    }
+    if (n_big > 0) {
+        const int slot = off_big + (expert ? p_big[expert - 1] : 0);
+        tiles192[slot] = ExpertTile{expert, n_full * 192, rem};
+    }
+    if (n_med > 0) {
+        const int slot = off_med + (expert ? p_med[expert - 1] : 0);
+        tiles192[slot] = ExpertTile{expert, n_full * 192, rem};
+    }
+    if (n_sml > 0) {
+        const int slot = off_sml + (expert ? p_sml[expert - 1] : 0);
+        tiles192[slot] = ExpertTile{expert, n_full * 192, rem};
+    }
+    if (n_32 > 0) {
+        const int slot = expert ? p_32[expert - 1] : 0;
+        tiles32[slot] = ExpertTile{expert, n_full * 192, rem};
+    }
+    for (int i = total192 + expert; i < cap192; i += 128) {
+        tiles192[i] = ExpertTile{-1, 0, 0};
+    }
+    for (int i = total32 + expert; i < cap32; i += 128) {
+        tiles32[i] = ExpertTile{-1, 0, 0};
+    }
+    if (expert == 0) {
+        dyn_meta[0] = uint32_t(min(total192, cap192));
+        dyn_meta[1] = uint32_t(min(total32, cap32));
+        dyn_meta[2] = 0u;
+        dyn_meta[3] = 0u;
+    }
+}
+
+__global__ __launch_bounds__(128) void build_expert_work_lpt256(int /*tokens*/, const int * /*jobs*/,
+        const int * sizes, ExpertTile * tiles256, int cap256, ExpertTile * tiles32, int cap32) {
+    const int expert = threadIdx.x;
+    __shared__ int p_full[128];
+    __shared__ int p_b3[128];
+    __shared__ int p_b2[128];
+    __shared__ int p_b1[128];
+    __shared__ int p_b0[128];
+    __shared__ int p_32[128];
+    const int count = sizes[expert];
+    const int n_full = count / 256;
+    const int rem = count - n_full * 256;
+    const int n_b3 = (rem > 192) ? 1 : 0;
+    const int n_b2 = (rem > 128 && rem <= 192) ? 1 : 0;
+    const int n_b1 = (rem > 64 && rem <= 128) ? 1 : 0;
+    const int n_b0 = (rem > 32 && rem <= 64) ? 1 : 0;
+    const int n_32 = (rem > 0 && rem <= 32) ? 1 : 0;
+    p_full[expert] = n_full;
+    p_b3[expert]   = n_b3;
+    p_b2[expert]   = n_b2;
+    p_b1[expert]   = n_b1;
+    p_b0[expert]   = n_b0;
+    p_32[expert]   = n_32;
+    lds_sync();
+    for (int offset = 1; offset < 128; offset *= 2) {
+        const int a = expert >= offset ? p_full[expert - offset] : 0;
+        const int b = expert >= offset ? p_b3[expert - offset] : 0;
+        const int c = expert >= offset ? p_b2[expert - offset] : 0;
+        const int d = expert >= offset ? p_b1[expert - offset] : 0;
+        const int e = expert >= offset ? p_b0[expert - offset] : 0;
+        const int f = expert >= offset ? p_32[expert - offset] : 0;
+        lds_sync();
+        p_full[expert] += a;
+        p_b3[expert]   += b;
+        p_b2[expert]   += c;
+        p_b1[expert]   += d;
+        p_b0[expert]   += e;
+        p_32[expert]   += f;
+        lds_sync();
+    }
+    const int off_b3 = p_full[127];
+    const int off_b2 = off_b3 + p_b3[127];
+    const int off_b1 = off_b2 + p_b2[127];
+    const int off_b0 = off_b1 + p_b1[127];
+    const int total256 = off_b0 + p_b0[127];
+    const int total32 = p_32[127];
+    if (n_full > 0) {
+        int slot = expert ? p_full[expert - 1] : 0;
+        for (int k = 0; k < n_full; ++k) {
+            tiles256[slot++] = ExpertTile{expert, k * 256, 256};
+        }
+    }
+    if (n_b3 > 0) tiles256[off_b3 + (expert ? p_b3[expert - 1] : 0)] = ExpertTile{expert, n_full * 256, rem};
+    if (n_b2 > 0) tiles256[off_b2 + (expert ? p_b2[expert - 1] : 0)] = ExpertTile{expert, n_full * 256, rem};
+    if (n_b1 > 0) tiles256[off_b1 + (expert ? p_b1[expert - 1] : 0)] = ExpertTile{expert, n_full * 256, rem};
+    if (n_b0 > 0) tiles256[off_b0 + (expert ? p_b0[expert - 1] : 0)] = ExpertTile{expert, n_full * 256, rem};
+    if (n_32 > 0) tiles32[expert ? p_32[expert - 1] : 0] = ExpertTile{expert, n_full * 256, rem};
+    for (int i = total256 + expert; i < cap256; i += 128) tiles256[i] = ExpertTile{-1, 0, 0};
+    for (int i = total32 + expert; i < cap32; i += 128) tiles32[i] = ExpertTile{-1, 0, 0};
+}
+
+__global__ __launch_bounds__(128) void build_expert_work_quad256(int /*tokens*/, const int * /*jobs*/,
+        const int * sizes, ExpertTile * tiles256, int cap256, ExpertTile * tiles192, int cap192,
+        ExpertTile * tiles128, int cap128, ExpertTile * tiles64, int cap64,
+        ExpertTile * tiles32, int cap32) {
+    const int expert = threadIdx.x;
+    __shared__ int p256[128], p192[128], p128[128], p64[128], p32[128];
+    const int count = sizes[expert];
+    const int n_full = count / 256;
+    const int r0 = count - n_full * 256;
+    const int n256 = n_full + ((r0 > 192) ? 1 : 0);
+    const int rem = (r0 > 192) ? 0 : r0;
+    const int n192 = (rem > 128) ? 1 : 0;
+    const int n128 = (rem > 64 && rem <= 128) ? 1 : 0;
+    const int n64  = (rem > 32 && rem <= 64) ? 1 : 0;
+    const int n32  = (rem > 0 && rem <= 32) ? 1 : 0;
+    p256[expert] = n256;
+    p192[expert] = n192;
+    p128[expert] = n128;
+    p64[expert]  = n64;
+    p32[expert]  = n32;
+    lds_sync();
+    for (int offset = 1; offset < 128; offset *= 2) {
+        const int a = expert >= offset ? p256[expert - offset] : 0;
+        const int b = expert >= offset ? p192[expert - offset] : 0;
+        const int c = expert >= offset ? p128[expert - offset] : 0;
+        const int d = expert >= offset ? p64[expert - offset] : 0;
+        const int e = expert >= offset ? p32[expert - offset] : 0;
+        lds_sync();
+        p256[expert] += a;
+        p192[expert] += b;
+        p128[expert] += c;
+        p64[expert]  += d;
+        p32[expert]  += e;
+        lds_sync();
+    }
+    const int total256 = p256[127];
+    const int total192 = p192[127];
+    const int total128 = p128[127];
+    const int total64  = p64[127];
+    const int total32  = p32[127];
+    if (n256 > 0) {
+        int slot = expert ? p256[expert - 1] : 0;
+        for (int k = 0; k < n_full; ++k) {
+            tiles256[slot++] = ExpertTile{expert, k * 256, 256};
+        }
+        if (r0 > 192) {
+            tiles256[slot++] = ExpertTile{expert, n_full * 256, r0};
+        }
+    }
+    const int tail_first = n_full * 256;
+    if (n192 > 0) tiles192[expert ? p192[expert - 1] : 0] = ExpertTile{expert, tail_first, rem};
+    if (n128 > 0) tiles128[expert ? p128[expert - 1] : 0] = ExpertTile{expert, tail_first, rem};
+    if (n64  > 0) tiles64[expert ? p64[expert - 1] : 0]   = ExpertTile{expert, tail_first, rem};
+    if (n32  > 0) tiles32[expert ? p32[expert - 1] : 0]   = ExpertTile{expert, tail_first, rem};
+    for (int i = total256 + expert; i < cap256; i += 128) tiles256[i] = ExpertTile{-1, 0, 0};
+    for (int i = total192 + expert; i < cap192; i += 128) tiles192[i] = ExpertTile{-1, 0, 0};
+    for (int i = total128 + expert; i < cap128; i += 128) tiles128[i] = ExpertTile{-1, 0, 0};
+    for (int i = total64  + expert; i < cap64;  i += 128) tiles64[i]  = ExpertTile{-1, 0, 0};
+    for (int i = total32  + expert; i < cap32;  i += 128) tiles32[i]  = ExpertTile{-1, 0, 0};
+}
+
+__global__ __launch_bounds__(128) void build_expert_work_duo192(int /*tokens*/, const int * /*jobs*/,
+        const int * sizes, ExpertTile * tiles192, int cap192, ExpertTile * tiles32, int cap32) {
+    const int expert = threadIdx.x;
+    __shared__ int p192[128];
+    __shared__ int p32[128];
+    const int count = sizes[expert];
+    const int n192_full = count / 192;
+    const int rem = count - n192_full * 192;
+    const int n192 = n192_full + ((rem > 32) ? 1 : 0);
+    const int n32 = (rem > 0 && rem <= 32) ? 1 : 0;
+    p192[expert] = n192;
+    p32[expert] = n32;
+    lds_sync();
+    for (int offset = 1; offset < 128; offset *= 2) {
+        const int prev192 = expert >= offset ? p192[expert - offset] : 0;
+        const int prev32 = expert >= offset ? p32[expert - offset] : 0;
+        lds_sync();
+        p192[expert] += prev192;
+        p32[expert] += prev32;
+        lds_sync();
+    }
+    const int total192 = p192[127];
+    if (n192 > 0) {
+        int slot = expert ? p192[expert - 1] : 0;
+        for (int k = 0; k < n192; ++k) {
+            const int first_job = k * 192;
+            tiles192[slot++] = ExpertTile{expert, first_job, min(count - first_job, 192)};
+        }
     }
     if (n32 > 0) {
         const int slot = expert ? p32[expert - 1] : 0;
-        tiles32[slot] = ExpertTile{expert, n128 * 128 + n64 * 64, rem32};
+        tiles32[slot] = ExpertTile{expert, n192_full * 192, rem};
     }
-    for (int i = total128_64 + expert; i < cap128; i += 128) {
+    for (int i = total192 + expert; i < cap192; i += 128) {
+        tiles192[i] = ExpertTile{-1, 0, 0};
+    }
+    for (int i = p32[127] + expert; i < cap32; i += 128) {
+        tiles32[i] = ExpertTile{-1, 0, 0};
+    }
+}
+
+__global__ __launch_bounds__(128) void build_expert_work_duo(int /*tokens*/, const int * /*jobs*/,
+        const int * sizes, ExpertTile * tiles128, int cap128, ExpertTile * tiles32, int cap32) {
+    const int expert = threadIdx.x;
+    __shared__ int p128[128];
+    __shared__ int p32[128];
+    const int count = sizes[expert];
+    const int n128_full = count / 128;
+    const int rem = count - n128_full * 128;
+    const int n128 = n128_full + ((rem > 32) ? 1 : 0);
+    const int n32 = (rem > 0 && rem <= 32) ? 1 : 0;
+    p128[expert] = n128;
+    p32[expert] = n32;
+    lds_sync();
+    for (int offset = 1; offset < 128; offset *= 2) {
+        const int prev128 = expert >= offset ? p128[expert - offset] : 0;
+        const int prev32 = expert >= offset ? p32[expert - offset] : 0;
+        lds_sync();
+        p128[expert] += prev128;
+        p32[expert] += prev32;
+        lds_sync();
+    }
+    const int total128 = p128[127];
+    if (n128 > 0) {
+        int slot = expert ? p128[expert - 1] : 0;
+        for (int k = 0; k < n128; ++k) {
+            const int first_job = k * 128;
+            tiles128[slot++] = ExpertTile{expert, first_job, min(count - first_job, 128)};
+        }
+    }
+    if (n32 > 0) {
+        const int slot = expert ? p32[expert - 1] : 0;
+        tiles32[slot] = ExpertTile{expert, n128_full * 128, rem};
+    }
+    for (int i = total128 + expert; i < cap128; i += 128) {
         tiles128[i] = ExpertTile{-1, 0, 0};
     }
     for (int i = p32[127] + expert; i < cap32; i += 128) {
         tiles32[i] = ExpertTile{-1, 0, 0};
     }
 }
+
 
 __global__ __launch_bounds__(128) void build_expert_work_tri_192(int tokens, const int * /*jobs*/,
         const int * sizes, ExpertTile * tiles192, int cap192, ExpertTile * tiles128, int cap128,
@@ -3283,6 +4052,174 @@ __global__ __launch_bounds__(128) void build_expert_work_tri_192(int tokens, con
         tiles32[i] = ExpertTile{-1, 0, 0};
     }
 }
+
+
+__global__ __launch_bounds__(128) void build_expert_work_quad(int /*tokens*/, const int * /*jobs*/,
+        const int * sizes, ExpertTile * tiles128, int cap128, ExpertTile * tiles96, int cap96,
+        ExpertTile * tiles64, int cap64, ExpertTile * tiles32, int cap32) {
+    const int expert = threadIdx.x;
+    __shared__ int p128[128];
+    __shared__ int p96[128];
+    __shared__ int p64[128];
+    __shared__ int p32[128];
+    const int count = sizes[expert];
+    const int n128_full = count / 128;
+    const int rem = count - n128_full * 128;
+    const int n128 = n128_full + ((rem > 96) ? 1 : 0);
+    const int n96 = (rem > 64 && rem <= 96) ? 1 : 0;
+    const int n64 = (rem > 32 && rem <= 64) ? 1 : 0;
+    const int n32 = (rem > 0 && rem <= 32) ? 1 : 0;
+    p128[expert] = n128;
+    p96[expert] = n96;
+    p64[expert] = n64;
+    p32[expert] = n32;
+    lds_sync();
+    for (int offset = 1; offset < 128; offset *= 2) {
+        const int prev128 = expert >= offset ? p128[expert - offset] : 0;
+        const int prev96 = expert >= offset ? p96[expert - offset] : 0;
+        const int prev64 = expert >= offset ? p64[expert - offset] : 0;
+        const int prev32 = expert >= offset ? p32[expert - offset] : 0;
+        lds_sync();
+        p128[expert] += prev128;
+        p96[expert] += prev96;
+        p64[expert] += prev64;
+        p32[expert] += prev32;
+        lds_sync();
+    }
+    const int total128 = p128[127];
+    if (n128 > 0) {
+        int slot = expert ? p128[expert - 1] : 0;
+        for (int k = 0; k < n128; ++k) {
+            const int first_job = k * 128;
+            if (slot < cap128) tiles128[slot] = ExpertTile{expert, first_job, min(count - first_job, 128)};
+            ++slot;
+        }
+    }
+    if (n96 > 0) {
+        const int slot = expert ? p96[expert - 1] : 0;
+        if (slot < cap96) tiles96[slot] = ExpertTile{expert, n128_full * 128, rem};
+    }
+    if (n64 > 0) {
+        const int slot = expert ? p64[expert - 1] : 0;
+        if (slot < cap64) tiles64[slot] = ExpertTile{expert, n128_full * 128, rem};
+    }
+    if (n32 > 0) {
+        const int slot = expert ? p32[expert - 1] : 0;
+        if (slot < cap32) tiles32[slot] = ExpertTile{expert, n128_full * 128, rem};
+    }
+    for (int i = total128 + expert; i < cap128; i += 128) {
+        tiles128[i] = ExpertTile{-1, 0, 0};
+    }
+    for (int i = p96[127] + expert; i < cap96; i += 128) {
+        tiles96[i] = ExpertTile{-1, 0, 0};
+    }
+    for (int i = p64[127] + expert; i < cap64; i += 128) {
+        tiles64[i] = ExpertTile{-1, 0, 0};
+    }
+    for (int i = p32[127] + expert; i < cap32; i += 128) {
+        tiles32[i] = ExpertTile{-1, 0, 0};
+    }
+}
+
+
+__global__ __launch_bounds__(128) void build_expert_work_64_32(int /*tokens*/, const int * /*jobs*/,
+        const int * sizes, ExpertTile * tiles64, int cap64, ExpertTile * tiles32, int cap32) {
+    const int expert = threadIdx.x;
+    __shared__ int p64[128];
+    __shared__ int p32[128];
+    const int count = sizes[expert];
+    const int n64_full = count / 64;
+    const int rem = count - n64_full * 64;
+    const int n64 = n64_full + ((rem > 32) ? 1 : 0);
+    const int n32 = (rem > 0 && rem <= 32) ? 1 : 0;
+    p64[expert] = n64;
+    p32[expert] = n32;
+    lds_sync();
+    for (int offset = 1; offset < 128; offset *= 2) {
+        const int prev64 = expert >= offset ? p64[expert - offset] : 0;
+        const int prev32 = expert >= offset ? p32[expert - offset] : 0;
+        lds_sync();
+        p64[expert] += prev64;
+        p32[expert] += prev32;
+        lds_sync();
+    }
+    if (n64 > 0) {
+        int slot = expert ? p64[expert - 1] : 0;
+        for (int k = 0; k < n64; ++k) {
+            const int first_job = k * 64;
+            if (slot < cap64) tiles64[slot] = ExpertTile{expert, first_job, min(count - first_job, 64)};
+            ++slot;
+        }
+    }
+    if (n32 > 0) {
+        const int slot = expert ? p32[expert - 1] : 0;
+        if (slot < cap32) tiles32[slot] = ExpertTile{expert, n64_full * 64, rem};
+    }
+    for (int i = p64[127] + expert; i < cap64; i += 128) {
+        tiles64[i] = ExpertTile{-1, 0, 0};
+    }
+    for (int i = p32[127] + expert; i < cap32; i += 128) {
+        tiles32[i] = ExpertTile{-1, 0, 0};
+    }
+}
+
+
+__global__ __launch_bounds__(128) void build_expert_work_tri_split96(int /*tokens*/, const int * /*jobs*/,
+        const int * sizes, ExpertTile * tiles128, int cap128, ExpertTile * tiles64, int cap64,
+        ExpertTile * tiles32, int cap32) {
+    const int expert = threadIdx.x;
+    __shared__ int p128[128];
+    __shared__ int p64[128];
+    __shared__ int p32[128];
+    const int count = sizes[expert];
+    const int n128_full = count / 128;
+    const int rem = count - n128_full * 128;
+    const int n128 = n128_full + ((rem > 96) ? 1 : 0);
+    const int n64 = (rem > 32 && rem <= 96) ? 1 : 0;
+    const int n32 = ((rem > 0 && rem <= 32) || (rem > 64 && rem <= 96)) ? 1 : 0;
+    p128[expert] = n128;
+    p64[expert] = n64;
+    p32[expert] = n32;
+    lds_sync();
+    for (int offset = 1; offset < 128; offset *= 2) {
+        const int prev128 = expert >= offset ? p128[expert - offset] : 0;
+        const int prev64 = expert >= offset ? p64[expert - offset] : 0;
+        const int prev32 = expert >= offset ? p32[expert - offset] : 0;
+        lds_sync();
+        p128[expert] += prev128;
+        p64[expert] += prev64;
+        p32[expert] += prev32;
+        lds_sync();
+    }
+    if (n128 > 0) {
+        int slot = expert ? p128[expert - 1] : 0;
+        for (int k = 0; k < n128; ++k) {
+            const int first_job = k * 128;
+            if (slot < cap128) tiles128[slot] = ExpertTile{expert, first_job, min(count - first_job, 128)};
+            ++slot;
+        }
+    }
+    if (n64 > 0) {
+        const int slot = expert ? p64[expert - 1] : 0;
+        if (slot < cap64) tiles64[slot] = ExpertTile{expert, n128_full * 128, min(rem, 64)};
+    }
+    if (n32 > 0) {
+        const int slot = expert ? p32[expert - 1] : 0;
+        const int first_job = n128_full * 128 + ((rem > 64) ? 64 : 0);
+        const int len = (rem > 64) ? (rem - 64) : rem;
+        if (slot < cap32) tiles32[slot] = ExpertTile{expert, first_job, len};
+    }
+    for (int i = p128[127] + expert; i < cap128; i += 128) {
+        tiles128[i] = ExpertTile{-1, 0, 0};
+    }
+    for (int i = p64[127] + expert; i < cap64; i += 128) {
+        tiles64[i] = ExpertTile{-1, 0, 0};
+    }
+    for (int i = p32[127] + expert; i < cap32; i += 128) {
+        tiles32[i] = ExpertTile{-1, 0, 0};
+    }
+}
+
 
 __global__ __launch_bounds__(128) void build_expert_work_unified(int tokens, const int * /*jobs*/,
         const int * sizes, ExpertTile * tiles, int cap) {
@@ -3995,10 +4932,953 @@ __global__ __launch_bounds__(256, 8) void expert_wmma_repacked_f16_down128(
     }
 }
 
-template<class TileQuant, int N_TILE>
+template<class TileQuant, int N_TILE, bool ContigHidden = false>
 __global__ __launch_bounds__(256, N_TILE == 192 ? 4 : 8) void expert_wmma_repacked_f16_gate_coop(
         const TileQuant * bank, const _Float16 * input_f16, int tokens,
-        const int * expert_jobs, const ExpertTile * tiles, _Float16 * hidden_f16) {
+        const int * expert_jobs, const ExpertTile * tiles, _Float16 * hidden_f16,
+        const float * exp_scale = nullptr, const uint32_t * exp_off = nullptr) {
+    constexpr int cols = width;
+    constexpr int matrix_rows = 2 * intermediate;
+    constexpr int k_blocks = cols / 32;
+    constexpr int m_tiles_total = matrix_rows / 16;
+    constexpr int BM = 2;
+    constexpr int NN = N_TILE / 64;
+    constexpr int up_tile_offset = (intermediate / 16) * k_blocks;
+
+    const ExpertTile tile = tiles[blockIdx.y];
+    const int tile_expert = readfirst_i(tile.expert);
+    if (tile_expert < 0) return;
+    const int tile_count = readfirst_i(tile.count);
+    const int tile_first = readfirst_i(tile.first_job);
+
+    const int wave_id = threadIdx.x >> 5;
+    const int wave_m = wave_id >> 2;
+    const int wave_n = wave_id & 3;
+    const int lane = threadIdx.x & 31;
+    const int a_lane = lane & 15;
+    const int half_wave = lane >> 4;
+    const int c8 = threadIdx.x & 3;
+    const int tok_g = threadIdx.x >> 2;
+
+    constexpr int DB = 1;
+    alignas(16) __shared__ _Float16 Bs[DB][4][2][16][32];
+    alignas(16) __shared__ _Float16 As[DB][N_TILE][32];
+
+    int * s_idx = reinterpret_cast<int *>(&As[0][0][0]);
+    if (threadIdx.x < N_TILE) {
+        const int job = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+        s_idx[threadIdx.x] = (job >= 0) ? (job / routes) : -1;
+    }
+    lds_sync();
+
+    const int raw_r0 = (tok_g < tile_count) ? s_idx[tok_g] : -1;
+    const int raw_r1 = (NN > 1 && 64 + tok_g < tile_count) ? s_idx[64 + tok_g] : -1;
+    const int raw_r2 = (NN > 2 && 128 + tok_g < tile_count) ? s_idx[128 + tok_g] : -1;
+    const int safe_r0 = (raw_r0 >= 0) ? raw_r0 : 0;
+    const int safe_r1 = (raw_r1 >= 0) ? raw_r1 : 0;
+    const int safe_r2 = (raw_r2 >= 0) ? raw_r2 : 0;
+    const _Float16 * const a_ptr0 = input_f16 + size_t(safe_r0) * cols + c8 * 8;
+    const _Float16 * const a_ptr1 = input_f16 + size_t(safe_r1) * cols + c8 * 8;
+    const _Float16 * const a_ptr2 = input_f16 + size_t(safe_r2) * cols + c8 * 8;
+    const bool valid_r0 = (raw_r0 >= 0);
+    const bool valid_r1 = (raw_r1 >= 0);
+    const bool valid_r2 = (raw_r2 >= 0);
+    const bool has_half1 = (NN > 1) && (tile_count > 64);
+    const bool has_half2 = (NN > 2) && (tile_count > 128);
+    lds_sync();
+
+    const int a_col0 = (c8 ^ ((tok_g >> 1) & 3)) * 8;
+    auto load_a = [&](int kb, uint4 & x0, uint4 & x1, uint4 & x2) {
+        const size_t k_off = size_t(kb) * 32;
+        x0 = valid_r0 ? *reinterpret_cast<const uint4 *>(a_ptr0 + k_off) : uint4{0u, 0u, 0u, 0u};
+        if constexpr (NN > 1) {
+            if (has_half1) {
+                x1 = valid_r1 ? *reinterpret_cast<const uint4 *>(a_ptr1 + k_off) : uint4{0u, 0u, 0u, 0u};
+            }
+        }
+        if constexpr (NN > 2) {
+            if (has_half2) {
+                x2 = valid_r2 ? *reinterpret_cast<const uint4 *>(a_ptr2 + k_off) : uint4{0u, 0u, 0u, 0u};
+            }
+        }
+    };
+    auto store_a = [&](int buf, const uint4 & x0, const uint4 & x1, const uint4 & x2) {
+        *reinterpret_cast<uint4 *>(&As[buf][tok_g][a_col0]) = x0;
+        if constexpr (NN > 1) {
+            if (has_half1) *reinterpret_cast<uint4 *>(&As[buf][64 + tok_g][a_col0]) = x1;
+        }
+        if constexpr (NN > 2) {
+            if (has_half2) *reinterpret_cast<uint4 *>(&As[buf][128 + tok_g][a_col0]) = x2;
+        }
+    };
+
+    const int coop_bm = wave_n >> 1;
+    const int coop_is_up = wave_n & 1;
+    const int coop_mt = blockIdx.x * 4 + wave_m * 2 + coop_bm;
+    const TileQuant * const b_tiles = bank
+        + (size_t(tile_expert) * m_tiles_total + readfirst_i(coop_mt)) * k_blocks
+        + (readfirst_i(coop_is_up) ? up_tile_offset : 0);
+    using CoopRaw = typename TileCoopRawSelector<TileQuant>::type;
+    const int b_swz = (a_lane >> 1) & 3;
+    const int b_col_lo = (coop_b_c8_lo(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    const int b_col_hi = (coop_b_c8_hi(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    auto store_b = [&](int buf, const uint4 & b_lo, const uint4 & b_hi) {
+        *reinterpret_cast<uint4 *>(&Bs[buf][wave_n][wave_m][a_lane][b_col_lo]) = b_lo;
+        *reinterpret_cast<uint4 *>(&Bs[buf][wave_n][wave_m][a_lane][b_col_hi]) = b_hi;
+    };
+
+    {
+        uint4 x0{}, x1{}, x2{};
+        load_a(0, x0, x1, x2);
+        const CoopRaw raw0 = load_coop_b(b_tiles[0], a_lane, half_wave);
+        store_a(0, x0, x1, x2);
+        store_b(0, unpack_coop_b_lo(raw0), unpack_coop_b_hi(raw0));
+    }
+    lds_sync();
+
+    const int row_a0 = wave_n * 16 + a_lane;
+    const int row_a1 = (4 + wave_n) * 16 + a_lane;
+    const int row_a2 = (8 + wave_n) * 16 + a_lane;
+    const bool do_n0 = (wave_n * 16 < tile_count);
+    const bool do_n1 = (NN > 1) && ((4 + wave_n) * 16 < tile_count);
+    const bool do_n2 = (NN > 2) && ((8 + wave_n) * 16 < tile_count);
+    InklingAccumulator acc_g[BM][NN]{};
+    InklingAccumulator acc_u[BM][NN]{};
+
+    auto compute_kk = [&](int buf, int kk, auto has_n1_tag, auto has_n2_tag) {
+        constexpr bool HasN1 = decltype(has_n1_tag)::value;
+        constexpr bool HasN2 = decltype(has_n2_tag)::value;
+        const auto a0 = inkling_load_frag_swz32(As[buf], row_a0, kk);
+        InklingHalfFragment a1{}, a2{};
+        if constexpr (NN > 1) { if constexpr (HasN1) a1 = inkling_load_frag_swz32(As[buf], row_a1, kk); }
+        if constexpr (NN > 2) { if constexpr (HasN2) a2 = inkling_load_frag_swz32(As[buf], row_a2, kk); }
+        const auto bg0 = inkling_load_frag_swz32(Bs[buf][0][wave_m], a_lane, kk);
+        const auto bu0 = inkling_load_frag_swz32(Bs[buf][1][wave_m], a_lane, kk);
+        acc_g[0][0] = inkling_wmma_mma(a0, bg0, acc_g[0][0]);
+        if constexpr (NN > 1) { if constexpr (HasN1) acc_g[0][1] = inkling_wmma_mma(a1, bg0, acc_g[0][1]); }
+        if constexpr (NN > 2) { if constexpr (HasN2) acc_g[0][2] = inkling_wmma_mma(a2, bg0, acc_g[0][2]); }
+        sched_barrier0();
+        const auto bg1 = inkling_load_frag_swz32(Bs[buf][2][wave_m], a_lane, kk);
+        acc_u[0][0] = inkling_wmma_mma(a0, bu0, acc_u[0][0]);
+        if constexpr (NN > 1) { if constexpr (HasN1) acc_u[0][1] = inkling_wmma_mma(a1, bu0, acc_u[0][1]); }
+        if constexpr (NN > 2) { if constexpr (HasN2) acc_u[0][2] = inkling_wmma_mma(a2, bu0, acc_u[0][2]); }
+        sched_barrier0();
+        const auto bu1 = inkling_load_frag_swz32(Bs[buf][3][wave_m], a_lane, kk);
+        acc_g[1][0] = inkling_wmma_mma(a0, bg1, acc_g[1][0]);
+        if constexpr (NN > 1) { if constexpr (HasN1) acc_g[1][1] = inkling_wmma_mma(a1, bg1, acc_g[1][1]); }
+        if constexpr (NN > 2) { if constexpr (HasN2) acc_g[1][2] = inkling_wmma_mma(a2, bg1, acc_g[1][2]); }
+        acc_u[1][0] = inkling_wmma_mma(a0, bu1, acc_u[1][0]);
+        if constexpr (NN > 1) { if constexpr (HasN1) acc_u[1][1] = inkling_wmma_mma(a1, bu1, acc_u[1][1]); }
+        if constexpr (NN > 2) { if constexpr (HasN2) acc_u[1][2] = inkling_wmma_mma(a2, bu1, acc_u[1][2]); }
+        sched_barrier0();
+    };
+
+    int buf = 0;
+    #pragma nounroll
+    for (int kb = 0; ; ++kb) {
+        const bool has_next = (kb + 1 < k_blocks);
+        uint4 x_nxt0{}, x_nxt1{}, x_nxt2{};
+        CoopRaw raw_nxt{};
+        if (has_next) {
+            load_a(kb + 1, x_nxt0, x_nxt1, x_nxt2);
+            raw_nxt = load_coop_b(b_tiles[kb + 1], a_lane, half_wave);
+        }
+        if constexpr (NN == 3) {
+            if (do_n2) {
+                compute_kk(buf, 0, std::true_type{}, std::true_type{});
+                compute_kk(buf, 16, std::true_type{}, std::true_type{});
+            } else if (do_n1) {
+                compute_kk(buf, 0, std::true_type{}, std::false_type{});
+                compute_kk(buf, 16, std::true_type{}, std::false_type{});
+            } else if (do_n0) {
+                compute_kk(buf, 0, std::false_type{}, std::false_type{});
+                compute_kk(buf, 16, std::false_type{}, std::false_type{});
+            }
+        } else if constexpr (NN == 2) {
+            if (do_n1) compute_kk(buf, 0, std::true_type{}, std::false_type{});
+            else if (do_n0) compute_kk(buf, 0, std::false_type{}, std::false_type{});
+            if (do_n1) compute_kk(buf, 16, std::true_type{}, std::false_type{});
+            else if (do_n0) compute_kk(buf, 16, std::false_type{}, std::false_type{});
+        } else {
+            if (do_n0) compute_kk(buf, 0, std::false_type{}, std::false_type{});
+            if (do_n0) compute_kk(buf, 16, std::false_type{}, std::false_type{});
+        }
+        if (!has_next) break;
+        const uint4 b_lo = unpack_coop_b_lo(raw_nxt);
+        const uint4 b_hi = unpack_coop_b_hi(raw_nxt);
+        if constexpr (DB == 1) {
+            lds_sync();
+            store_a(0, x_nxt0, x_nxt1, x_nxt2);
+            store_b(0, b_lo, b_hi);
+            lds_sync();
+        } else {
+            const int nxt = buf ^ 1;
+            store_a(nxt, x_nxt0, x_nxt1, x_nxt2);
+            store_b(nxt, b_lo, b_hi);
+            lds_sync();
+            buf = nxt;
+        }
+    }
+
+    int * s_jobs = reinterpret_cast<int *>(&As[0][0][0]);
+    int slot_base = 0;
+    if constexpr (ContigHidden) {
+        slot_base = readfirst_i(int(exp_off[tile_expert])) + tile_first;
+    } else {
+        lds_sync();
+        if (threadIdx.x < N_TILE) {
+            s_jobs[threadIdx.x] = (threadIdx.x < tile_count)
+                ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+        }
+        lds_sync();
+    }
+
+    const float es = (std::is_same_v<TileQuant, NVFP4Tile16> && exp_scale) ? exp_scale[tile_expert] : 1.0f;
+    const int row_base = blockIdx.x * 64 + wave_m * 32 + a_lane;
+    #pragma unroll
+    for (int in = 0; in < NN; ++in) {
+        if ((in == 0 && do_n0) || (NN > 1 && in == 1 && do_n1) || (NN > 2 && in == 2 && do_n2)) {
+            const int c_base = (in * 4 + wave_n) * 16;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int tok = c_base + 2 * i + half_wave;
+                const int j = (tok < tile_count) ? (ContigHidden ? (slot_base + tok) : s_jobs[tok]) : -1;
+                if (j >= 0) {
+                    #pragma unroll
+                    for (int bm = 0; bm < BM; ++bm) {
+                        const int row = row_base + bm * 16;
+                        if constexpr (std::is_same_v<TileQuant, NVFP4Tile16>) {
+                            hidden_f16[size_t(j) * intermediate + row] =
+                                static_cast<_Float16>(fast_situ(acc_g[bm][in][i] * es, acc_u[bm][in][i] * es));
+                        } else {
+                            hidden_f16[size_t(j) * intermediate + row] =
+                                static_cast<_Float16>(fast_situ(acc_g[bm][in][i], acc_u[bm][in][i]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<class TileQuant, int N_TILE, bool ContigHidden = false>
+__global__ __launch_bounds__(256, N_TILE == 192 ? 4 : 8) void expert_wmma_repacked_f16_down_coop(
+        const TileQuant * bank, const _Float16 * hidden_f16, int tokens,
+        const int * expert_jobs, const ExpertTile * tiles, _Float16 * output_f16,
+        const float * exp_scale = nullptr, const uint32_t * exp_off = nullptr) {
+    constexpr int cols = intermediate;
+    constexpr int rows = width;
+    constexpr int k_blocks = cols / 32;
+    constexpr int m_tiles_total = width / 16;
+    constexpr int BM = 4;
+    constexpr int NN = N_TILE / 64;
+
+    const ExpertTile tile = tiles[blockIdx.y];
+    const int tile_expert = readfirst_i(tile.expert);
+    if (tile_expert < 0) return;
+    const int tile_count = readfirst_i(tile.count);
+    const int tile_first = readfirst_i(tile.first_job);
+
+    const int wave_id = threadIdx.x >> 5;
+    const int wave_m = wave_id >> 2;
+    const int wave_n = wave_id & 3;
+    const int lane = threadIdx.x & 31;
+    const int a_lane = lane & 15;
+    const int half_wave = lane >> 4;
+    const int c8 = threadIdx.x & 3;
+    const int tok_g = threadIdx.x >> 2;
+
+    constexpr int DB = 1;
+    alignas(16) __shared__ _Float16 Bs[DB][4][2][16][32];
+    alignas(16) __shared__ _Float16 As[DB][N_TILE][32];
+
+    const _Float16 * a_ptr0 = nullptr;
+    const _Float16 * a_ptr1 = nullptr;
+    const _Float16 * a_ptr2 = nullptr;
+    bool valid_r0 = false, valid_r1 = false, valid_r2 = false;
+    if constexpr (ContigHidden) {
+        const int slot_base = readfirst_i(int(exp_off[tile_expert])) + tile_first;
+        valid_r0 = (tok_g < tile_count);
+        valid_r1 = (NN > 1) && (64 + tok_g < tile_count);
+        valid_r2 = (NN > 2) && (128 + tok_g < tile_count);
+        a_ptr0 = hidden_f16 + size_t(slot_base + tok_g) * cols + c8 * 8;
+    } else {
+        int * s_idx = reinterpret_cast<int *>(&As[0][0][0]);
+        if (threadIdx.x < N_TILE) {
+            s_idx[threadIdx.x] = (threadIdx.x < tile_count)
+                ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+        }
+        lds_sync();
+        const int raw_r0 = (tok_g < tile_count) ? s_idx[tok_g] : -1;
+        const int raw_r1 = (NN > 1 && 64 + tok_g < tile_count) ? s_idx[64 + tok_g] : -1;
+        const int raw_r2 = (NN > 2 && 128 + tok_g < tile_count) ? s_idx[128 + tok_g] : -1;
+        valid_r0 = (raw_r0 >= 0);
+        valid_r1 = (raw_r1 >= 0);
+        valid_r2 = (raw_r2 >= 0);
+        a_ptr0 = hidden_f16 + size_t(valid_r0 ? raw_r0 : 0) * cols + c8 * 8;
+        a_ptr1 = hidden_f16 + size_t(valid_r1 ? raw_r1 : 0) * cols + c8 * 8;
+        a_ptr2 = hidden_f16 + size_t(valid_r2 ? raw_r2 : 0) * cols + c8 * 8;
+        lds_sync();
+    }
+    const bool has_half1 = (NN > 1) && (tile_count > 64);
+    const bool has_half2 = (NN > 2) && (tile_count > 128);
+
+    const int a_col0 = (c8 ^ ((tok_g >> 1) & 3)) * 8;
+    auto load_a = [&](int kb, uint4 & x0, uint4 & x1, uint4 & x2) {
+        const size_t k_off = size_t(kb) * 32;
+        x0 = valid_r0 ? *reinterpret_cast<const uint4 *>(a_ptr0 + k_off) : uint4{0u, 0u, 0u, 0u};
+        if constexpr (NN > 1) {
+            if (has_half1) {
+                const _Float16 * p1 = ContigHidden ? (a_ptr0 + size_t(64) * cols) : a_ptr1;
+                x1 = valid_r1 ? *reinterpret_cast<const uint4 *>(p1 + k_off) : uint4{0u, 0u, 0u, 0u};
+            }
+        }
+        if constexpr (NN > 2) {
+            if (has_half2) {
+                const _Float16 * p2 = ContigHidden ? (a_ptr0 + size_t(128) * cols) : a_ptr2;
+                x2 = valid_r2 ? *reinterpret_cast<const uint4 *>(p2 + k_off) : uint4{0u, 0u, 0u, 0u};
+            }
+        }
+    };
+    auto store_a = [&](int buf, const uint4 & x0, const uint4 & x1, const uint4 & x2) {
+        *reinterpret_cast<uint4 *>(&As[buf][tok_g][a_col0]) = x0;
+        if constexpr (NN > 1) {
+            if (has_half1) *reinterpret_cast<uint4 *>(&As[buf][64 + tok_g][a_col0]) = x1;
+        }
+        if constexpr (NN > 2) {
+            if (has_half2) *reinterpret_cast<uint4 *>(&As[buf][128 + tok_g][a_col0]) = x2;
+        }
+    };
+
+    const int coop_mt = blockIdx.x * 8 + wave_id;
+    const TileQuant * const b_tiles = bank + (size_t(tile_expert) * m_tiles_total + readfirst_i(coop_mt)) * k_blocks;
+    using CoopRaw = typename TileCoopRawSelector<TileQuant>::type;
+    const int b_swz = (a_lane >> 1) & 3;
+    const int b_col_lo = (coop_b_c8_lo(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    const int b_col_hi = (coop_b_c8_hi(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    auto store_b = [&](int buf, const uint4 & b_lo, const uint4 & b_hi) {
+        *reinterpret_cast<uint4 *>(&Bs[buf][wave_n][wave_m][a_lane][b_col_lo]) = b_lo;
+        *reinterpret_cast<uint4 *>(&Bs[buf][wave_n][wave_m][a_lane][b_col_hi]) = b_hi;
+    };
+
+    {
+        uint4 x0{}, x1{}, x2{};
+        load_a(0, x0, x1, x2);
+        const CoopRaw raw0 = load_coop_b(b_tiles[0], a_lane, half_wave);
+        store_a(0, x0, x1, x2);
+        store_b(0, unpack_coop_b_lo(raw0), unpack_coop_b_hi(raw0));
+    }
+    lds_sync();
+
+    const int row_a0 = wave_n * 16 + a_lane;
+    const int row_a1 = (4 + wave_n) * 16 + a_lane;
+    const int row_a2 = (8 + wave_n) * 16 + a_lane;
+    const bool do_n0 = (wave_n * 16 < tile_count);
+    const bool do_n1 = (NN > 1) && ((4 + wave_n) * 16 < tile_count);
+    const bool do_n2 = (NN > 2) && ((8 + wave_n) * 16 < tile_count);
+    InklingAccumulator acc[BM][NN]{};
+
+    auto compute_kk = [&](int buf, int kk, auto has_n1_tag, auto has_n2_tag) {
+        constexpr bool HasN1 = decltype(has_n1_tag)::value;
+        constexpr bool HasN2 = decltype(has_n2_tag)::value;
+        const auto a0 = inkling_load_frag_swz32(As[buf], row_a0, kk);
+        InklingHalfFragment a1{}, a2{};
+        if constexpr (NN > 1) { if constexpr (HasN1) a1 = inkling_load_frag_swz32(As[buf], row_a1, kk); }
+        if constexpr (NN > 2) { if constexpr (HasN2) a2 = inkling_load_frag_swz32(As[buf], row_a2, kk); }
+        const auto b0 = inkling_load_frag_swz32(Bs[buf][0][wave_m], a_lane, kk);
+        const auto b1 = inkling_load_frag_swz32(Bs[buf][1][wave_m], a_lane, kk);
+        acc[0][0] = inkling_wmma_mma(a0, b0, acc[0][0]);
+        if constexpr (NN > 1) { if constexpr (HasN1) acc[0][1] = inkling_wmma_mma(a1, b0, acc[0][1]); }
+        if constexpr (NN > 2) { if constexpr (HasN2) acc[0][2] = inkling_wmma_mma(a2, b0, acc[0][2]); }
+        sched_barrier0();
+        const auto b2 = inkling_load_frag_swz32(Bs[buf][2][wave_m], a_lane, kk);
+        acc[1][0] = inkling_wmma_mma(a0, b1, acc[1][0]);
+        if constexpr (NN > 1) { if constexpr (HasN1) acc[1][1] = inkling_wmma_mma(a1, b1, acc[1][1]); }
+        if constexpr (NN > 2) { if constexpr (HasN2) acc[1][2] = inkling_wmma_mma(a2, b1, acc[1][2]); }
+        sched_barrier0();
+        const auto b3 = inkling_load_frag_swz32(Bs[buf][3][wave_m], a_lane, kk);
+        acc[2][0] = inkling_wmma_mma(a0, b2, acc[2][0]);
+        if constexpr (NN > 1) { if constexpr (HasN1) acc[2][1] = inkling_wmma_mma(a1, b2, acc[2][1]); }
+        if constexpr (NN > 2) { if constexpr (HasN2) acc[2][2] = inkling_wmma_mma(a2, b2, acc[2][2]); }
+        acc[3][0] = inkling_wmma_mma(a0, b3, acc[3][0]);
+        if constexpr (NN > 1) { if constexpr (HasN1) acc[3][1] = inkling_wmma_mma(a1, b3, acc[3][1]); }
+        if constexpr (NN > 2) { if constexpr (HasN2) acc[3][2] = inkling_wmma_mma(a2, b3, acc[3][2]); }
+        sched_barrier0();
+    };
+
+    int buf = 0;
+    #pragma nounroll
+    for (int kb = 0; ; ++kb) {
+        const bool has_next = (kb + 1 < k_blocks);
+        uint4 x_nxt0{}, x_nxt1{}, x_nxt2{};
+        CoopRaw raw_nxt{};
+        if (has_next) {
+            load_a(kb + 1, x_nxt0, x_nxt1, x_nxt2);
+            raw_nxt = load_coop_b(b_tiles[kb + 1], a_lane, half_wave);
+        }
+        if constexpr (NN == 3) {
+            if (do_n2) {
+                compute_kk(buf, 0, std::true_type{}, std::true_type{});
+                compute_kk(buf, 16, std::true_type{}, std::true_type{});
+            } else if (do_n1) {
+                compute_kk(buf, 0, std::true_type{}, std::false_type{});
+                compute_kk(buf, 16, std::true_type{}, std::false_type{});
+            } else if (do_n0) {
+                compute_kk(buf, 0, std::false_type{}, std::false_type{});
+                compute_kk(buf, 16, std::false_type{}, std::false_type{});
+            }
+        } else if constexpr (NN == 2) {
+            if (do_n1) compute_kk(buf, 0, std::true_type{}, std::false_type{});
+            else if (do_n0) compute_kk(buf, 0, std::false_type{}, std::false_type{});
+            if (do_n1) compute_kk(buf, 16, std::true_type{}, std::false_type{});
+            else if (do_n0) compute_kk(buf, 16, std::false_type{}, std::false_type{});
+        } else {
+            if (do_n0) compute_kk(buf, 0, std::false_type{}, std::false_type{});
+            if (do_n0) compute_kk(buf, 16, std::false_type{}, std::false_type{});
+        }
+        if (!has_next) break;
+        const uint4 b_lo = unpack_coop_b_lo(raw_nxt);
+        const uint4 b_hi = unpack_coop_b_hi(raw_nxt);
+        if constexpr (DB == 1) {
+            lds_sync();
+            store_a(0, x_nxt0, x_nxt1, x_nxt2);
+            store_b(0, b_lo, b_hi);
+            lds_sync();
+        } else {
+            const int nxt = buf ^ 1;
+            store_a(nxt, x_nxt0, x_nxt1, x_nxt2);
+            store_b(nxt, b_lo, b_hi);
+            lds_sync();
+            buf = nxt;
+        }
+    }
+
+    lds_sync();
+    int * s_jobs = reinterpret_cast<int *>(&As[0][0][0]);
+    if (threadIdx.x < N_TILE) {
+        s_jobs[threadIdx.x] = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+    }
+    lds_sync();
+
+    const float es = (std::is_same_v<TileQuant, NVFP4Tile16> && exp_scale) ? exp_scale[tile_expert] : 1.0f;
+    const int row_base = blockIdx.x * 128 + wave_m * 64 + a_lane;
+    #pragma unroll
+    for (int in = 0; in < NN; ++in) {
+        if ((in == 0 && do_n0) || (NN > 1 && in == 1 && do_n1) || (NN > 2 && in == 2 && do_n2)) {
+            const int c_base = (in * 4 + wave_n) * 16;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int tok = c_base + 2 * i + half_wave;
+                const int j = (tok < tile_count) ? s_jobs[tok] : -1;
+                if (j >= 0) {
+                    #pragma unroll
+                    for (int bm = 0; bm < BM; ++bm) {
+                        const int row = row_base + bm * 16;
+                        if constexpr (std::is_same_v<TileQuant, NVFP4Tile16>) {
+                            output_f16[size_t(j) * rows + row] = static_cast<_Float16>(acc[bm][in][i] * es);
+                        } else {
+                            output_f16[size_t(j) * rows + row] = static_cast<_Float16>(acc[bm][in][i]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<class TileQuant, bool OpselF16>
+__global__ __launch_bounds__(256, OpselF16 ? 4 : 2) void expert_wmma_repacked_f16_gate_coop256(
+        const TileQuant * __restrict__ bank, const _Float16 * __restrict__ input_f16, int tokens,
+        const int * __restrict__ expert_jobs, const ExpertTile * __restrict__ tiles,
+        _Float16 * __restrict__ hidden_f16, const float * __restrict__ exp_scale = nullptr) {
+    constexpr int N_TILE = 256;
+    constexpr int cols = width;
+    constexpr int matrix_rows = 2 * intermediate;
+    constexpr int k_blocks = cols / 32;
+    constexpr int m_tiles_total = matrix_rows / 16;
+    constexpr int BM = 2;
+    constexpr int NN = 4;
+    constexpr int up_tile_offset = (intermediate / 16) * k_blocks;
+    constexpr int SHIFT = (OpselF16 && std::is_same_v<TileQuant, NVFP4Tile16>) ? 5 : 0;
+
+    const ExpertTile tile = tiles[blockIdx.y];
+    const int tile_expert = readfirst_i(tile.expert);
+    if (tile_expert < 0) return;
+    const int tile_count = readfirst_i(tile.count);
+    const int tile_first = readfirst_i(tile.first_job);
+
+    const int wave_id = threadIdx.x >> 5;
+    const int wave_m = wave_id >> 2;
+    const int wave_n = wave_id & 3;
+    const int lane = threadIdx.x & 31;
+    const int a_lane = lane & 15;
+    const int half_wave = lane >> 4;
+    const int c8 = threadIdx.x & 3;
+    const int tok_g = threadIdx.x >> 2;
+
+    alignas(16) __shared__ _Float16 Bs[4][2][16][32];
+    alignas(16) __shared__ _Float16 As[N_TILE][32];
+
+    int * s_idx = reinterpret_cast<int *>(&As[0][0]);
+    if (threadIdx.x < N_TILE) {
+        const int job = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+        s_idx[threadIdx.x] = (job >= 0) ? (job / routes) : -1;
+    }
+    lds_sync();
+
+    const int raw_r0 = (tok_g < tile_count) ? s_idx[tok_g] : -1;
+    const int raw_r1 = (64 + tok_g < tile_count) ? s_idx[64 + tok_g] : -1;
+    const int raw_r2 = (128 + tok_g < tile_count) ? s_idx[128 + tok_g] : -1;
+    const int raw_r3 = (192 + tok_g < tile_count) ? s_idx[192 + tok_g] : -1;
+    const _Float16 * const a_ptr0 = input_f16 + size_t(raw_r0 >= 0 ? raw_r0 : 0) * cols + c8 * 8;
+    const _Float16 * const a_ptr1 = input_f16 + size_t(raw_r1 >= 0 ? raw_r1 : 0) * cols + c8 * 8;
+    const _Float16 * const a_ptr2 = input_f16 + size_t(raw_r2 >= 0 ? raw_r2 : 0) * cols + c8 * 8;
+    const _Float16 * const a_ptr3 = input_f16 + size_t(raw_r3 >= 0 ? raw_r3 : 0) * cols + c8 * 8;
+    const bool valid_r0 = (raw_r0 >= 0);
+    const bool valid_r1 = (raw_r1 >= 0);
+    const bool valid_r2 = (raw_r2 >= 0);
+    const bool valid_r3 = (raw_r3 >= 0);
+    const bool has_h1 = (tile_count > 64);
+    const bool has_h2 = (tile_count > 128);
+    const bool has_h3 = (tile_count > 192);
+    lds_sync();
+
+    const int a_col0 = (c8 ^ ((tok_g >> 1) & 3)) * 8;
+    auto load_a = [&](int kb, uint4 & x0, uint4 & x1, uint4 & x2, uint4 & x3) {
+        const size_t k_off = size_t(kb) * 32;
+        x0 = valid_r0 ? *reinterpret_cast<const uint4 *>(a_ptr0 + k_off) : uint4{0u, 0u, 0u, 0u};
+        if (has_h1) x1 = valid_r1 ? *reinterpret_cast<const uint4 *>(a_ptr1 + k_off) : uint4{0u, 0u, 0u, 0u};
+        if (has_h2) x2 = valid_r2 ? *reinterpret_cast<const uint4 *>(a_ptr2 + k_off) : uint4{0u, 0u, 0u, 0u};
+        if (has_h3) x3 = valid_r3 ? *reinterpret_cast<const uint4 *>(a_ptr3 + k_off) : uint4{0u, 0u, 0u, 0u};
+    };
+    auto store_a = [&](const uint4 & x0, const uint4 & x1, const uint4 & x2, const uint4 & x3) {
+        *reinterpret_cast<uint4 *>(&As[tok_g][a_col0]) = x0;
+        if (has_h1) *reinterpret_cast<uint4 *>(&As[64 + tok_g][a_col0]) = x1;
+        if (has_h2) *reinterpret_cast<uint4 *>(&As[128 + tok_g][a_col0]) = x2;
+        if (has_h3) *reinterpret_cast<uint4 *>(&As[192 + tok_g][a_col0]) = x3;
+    };
+
+    const int coop_bm = wave_n >> 1;
+    const int coop_is_up = wave_n & 1;
+    const int coop_mt = blockIdx.x * 4 + wave_m * 2 + coop_bm;
+    const TileQuant * const b_tiles = bank
+        + (size_t(tile_expert) * m_tiles_total + readfirst_i(coop_mt)) * k_blocks
+        + (readfirst_i(coop_is_up) ? up_tile_offset : 0);
+    using CoopRaw = typename TileCoopRawSelector<TileQuant>::type;
+    const int b_swz = (a_lane >> 1) & 3;
+    const int b_col_lo = (coop_b_c8_lo(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    const int b_col_hi = (coop_b_c8_hi(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    auto store_b = [&](const uint4 & b_lo, const uint4 & b_hi) {
+        *reinterpret_cast<uint4 *>(&Bs[wave_n][wave_m][a_lane][b_col_lo]) = b_lo;
+        *reinterpret_cast<uint4 *>(&Bs[wave_n][wave_m][a_lane][b_col_hi]) = b_hi;
+    };
+
+    {
+        uint4 x0{}, x1{}, x2{}, x3{};
+        load_a(0, x0, x1, x2, x3);
+        const CoopRaw raw0 = load_coop_b(b_tiles[0], a_lane, half_wave);
+        store_a(x0, x1, x2, x3);
+        store_b(unpack_coop_b_lo_ps<SHIFT>(raw0), unpack_coop_b_hi_ps<SHIFT>(raw0));
+    }
+    lds_sync();
+
+    const int row_a0 = wave_n * 16 + a_lane;
+    const int row_a1 = (4 + wave_n) * 16 + a_lane;
+    const int row_a2 = (8 + wave_n) * 16 + a_lane;
+    const int row_a3 = (12 + wave_n) * 16 + a_lane;
+    const bool do_n0 = (wave_n * 16 < tile_count);
+    const bool do_n1 = ((4 + wave_n) * 16 < tile_count);
+    const bool do_n2 = ((8 + wave_n) * 16 < tile_count);
+    const bool do_n3 = ((12 + wave_n) * 16 < tile_count);
+    using Half16 = _Float16 __attribute__((ext_vector_type(16)));
+    Half16 acc_pk[OpselF16 ? BM : 1][OpselF16 ? NN : 1]{};
+    InklingAccumulator acc_g[OpselF16 ? 1 : BM][OpselF16 ? 1 : NN]{};
+    InklingAccumulator acc_u[OpselF16 ? 1 : BM][OpselF16 ? 1 : NN]{};
+
+    auto compute_kk = [&](int kk, auto has_n1_tag, auto has_n2_tag, auto has_n3_tag) {
+        constexpr bool HasN1 = decltype(has_n1_tag)::value;
+        constexpr bool HasN2 = decltype(has_n2_tag)::value;
+        constexpr bool HasN3 = decltype(has_n3_tag)::value;
+        const auto a0 = inkling_load_frag_swz32(As, row_a0, kk);
+        InklingHalfFragment a1{}, a2{}, a3{};
+        if constexpr (HasN1) a1 = inkling_load_frag_swz32(As, row_a1, kk);
+        if constexpr (HasN2) a2 = inkling_load_frag_swz32(As, row_a2, kk);
+        if constexpr (HasN3) a3 = inkling_load_frag_swz32(As, row_a3, kk);
+        const auto bg0 = inkling_load_frag_swz32(Bs[0][wave_m], a_lane, kk);
+        const auto bu0 = inkling_load_frag_swz32(Bs[1][wave_m], a_lane, kk);
+        sched_barrier0();
+        if constexpr (OpselF16) {
+#if defined(__HIP_DEVICE_COMPILE__)
+            acc_pk[0][0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a0, bg0, acc_pk[0][0], false);
+            if constexpr (HasN1) acc_pk[0][1] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a1, bg0, acc_pk[0][1], false);
+            if constexpr (HasN2) acc_pk[0][2] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a2, bg0, acc_pk[0][2], false);
+            if constexpr (HasN3) acc_pk[0][3] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a3, bg0, acc_pk[0][3], false);
+            sched_barrier0();
+            const auto bg1 = inkling_load_frag_swz32(Bs[2][wave_m], a_lane, kk);
+            sched_barrier0();
+            acc_pk[1][0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a0, bg1, acc_pk[1][0], false);
+            if constexpr (HasN1) acc_pk[1][1] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a1, bg1, acc_pk[1][1], false);
+            if constexpr (HasN2) acc_pk[1][2] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a2, bg1, acc_pk[1][2], false);
+            if constexpr (HasN3) acc_pk[1][3] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a3, bg1, acc_pk[1][3], false);
+            sched_barrier0();
+            const auto bu1 = inkling_load_frag_swz32(Bs[3][wave_m], a_lane, kk);
+            sched_barrier0();
+            acc_pk[0][0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a0, bu0, acc_pk[0][0], true);
+            if constexpr (HasN1) acc_pk[0][1] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a1, bu0, acc_pk[0][1], true);
+            if constexpr (HasN2) acc_pk[0][2] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a2, bu0, acc_pk[0][2], true);
+            if constexpr (HasN3) acc_pk[0][3] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a3, bu0, acc_pk[0][3], true);
+            sched_barrier0();
+            acc_pk[1][0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a0, bu1, acc_pk[1][0], true);
+            if constexpr (HasN1) acc_pk[1][1] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a1, bu1, acc_pk[1][1], true);
+            if constexpr (HasN2) acc_pk[1][2] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a2, bu1, acc_pk[1][2], true);
+            if constexpr (HasN3) acc_pk[1][3] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a3, bu1, acc_pk[1][3], true);
+            sched_barrier0();
+#endif
+        } else {
+            acc_g[0][0] = inkling_wmma_mma(a0, bg0, acc_g[0][0]);
+            if constexpr (HasN1) acc_g[0][1] = inkling_wmma_mma(a1, bg0, acc_g[0][1]);
+            if constexpr (HasN2) acc_g[0][2] = inkling_wmma_mma(a2, bg0, acc_g[0][2]);
+            if constexpr (HasN3) acc_g[0][3] = inkling_wmma_mma(a3, bg0, acc_g[0][3]);
+            sched_barrier0();
+            const auto bg1 = inkling_load_frag_swz32(Bs[2][wave_m], a_lane, kk);
+            sched_barrier0();
+            acc_u[0][0] = inkling_wmma_mma(a0, bu0, acc_u[0][0]);
+            if constexpr (HasN1) acc_u[0][1] = inkling_wmma_mma(a1, bu0, acc_u[0][1]);
+            if constexpr (HasN2) acc_u[0][2] = inkling_wmma_mma(a2, bu0, acc_u[0][2]);
+            if constexpr (HasN3) acc_u[0][3] = inkling_wmma_mma(a3, bu0, acc_u[0][3]);
+            sched_barrier0();
+            const auto bu1 = inkling_load_frag_swz32(Bs[3][wave_m], a_lane, kk);
+            sched_barrier0();
+            acc_g[1][0] = inkling_wmma_mma(a0, bg1, acc_g[1][0]);
+            if constexpr (HasN1) acc_g[1][1] = inkling_wmma_mma(a1, bg1, acc_g[1][1]);
+            if constexpr (HasN2) acc_g[1][2] = inkling_wmma_mma(a2, bg1, acc_g[1][2]);
+            if constexpr (HasN3) acc_g[1][3] = inkling_wmma_mma(a3, bg1, acc_g[1][3]);
+            sched_barrier0();
+            acc_u[1][0] = inkling_wmma_mma(a0, bu1, acc_u[1][0]);
+            if constexpr (HasN1) acc_u[1][1] = inkling_wmma_mma(a1, bu1, acc_u[1][1]);
+            if constexpr (HasN2) acc_u[1][2] = inkling_wmma_mma(a2, bu1, acc_u[1][2]);
+            if constexpr (HasN3) acc_u[1][3] = inkling_wmma_mma(a3, bu1, acc_u[1][3]);
+            sched_barrier0();
+        }
+    };
+
+    #pragma nounroll
+    for (int kb = 0; ; ++kb) {
+        const bool has_next = (kb + 1 < k_blocks);
+        uint4 x0{}, x1{}, x2{}, x3{};
+        CoopRaw raw_nxt{};
+        if (has_next) {
+            load_a(kb + 1, x0, x1, x2, x3);
+            raw_nxt = load_coop_b(b_tiles[kb + 1], a_lane, half_wave);
+        }
+        if (do_n3) {
+            compute_kk(0, std::true_type{}, std::true_type{}, std::true_type{});
+            compute_kk(16, std::true_type{}, std::true_type{}, std::true_type{});
+        } else if (do_n2) {
+            compute_kk(0, std::true_type{}, std::true_type{}, std::false_type{});
+            compute_kk(16, std::true_type{}, std::true_type{}, std::false_type{});
+        } else if (do_n1) {
+            compute_kk(0, std::true_type{}, std::false_type{}, std::false_type{});
+            compute_kk(16, std::true_type{}, std::false_type{}, std::false_type{});
+        } else if (do_n0) {
+            compute_kk(0, std::false_type{}, std::false_type{}, std::false_type{});
+            compute_kk(16, std::false_type{}, std::false_type{}, std::false_type{});
+        }
+        if (!has_next) break;
+        const uint4 b_lo = unpack_coop_b_lo_ps<SHIFT>(raw_nxt);
+        const uint4 b_hi = unpack_coop_b_hi_ps<SHIFT>(raw_nxt);
+        lds_sync();
+        store_a(x0, x1, x2, x3);
+        store_b(b_lo, b_hi);
+        lds_sync();
+    }
+
+    lds_sync();
+    int * s_jobs = reinterpret_cast<int *>(&As[0][0]);
+    if (threadIdx.x < N_TILE) {
+        s_jobs[threadIdx.x] = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+    }
+    lds_sync();
+
+    const float es = (std::is_same_v<TileQuant, NVFP4Tile16> && exp_scale)
+        ? (exp_scale[tile_expert] * float(1 << SHIFT)) : 1.0f;
+    const int row_base = blockIdx.x * 64 + wave_m * 32 + a_lane;
+    #pragma unroll
+    for (int in = 0; in < NN; ++in) {
+        if ((in == 0 && do_n0) || (in == 1 && do_n1) || (in == 2 && do_n2) || (in == 3 && do_n3)) {
+            const int c_base = (in * 4 + wave_n) * 16;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int tok = c_base + 2 * i + half_wave;
+                const int j = (tok < tile_count) ? s_jobs[tok] : -1;
+                if (j >= 0) {
+                    #pragma unroll
+                    for (int bm = 0; bm < BM; ++bm) {
+                        const int row = row_base + bm * 16;
+                        const float gv = OpselF16 ? float(acc_pk[bm][in][2 * i])     : acc_g[bm][in][i];
+                        const float uv = OpselF16 ? float(acc_pk[bm][in][2 * i + 1]) : acc_u[bm][in][i];
+                        if constexpr (std::is_same_v<TileQuant, NVFP4Tile16>) {
+                            hidden_f16[size_t(j) * intermediate + row] =
+                                static_cast<_Float16>(fast_situ(gv * es, uv * es));
+                        } else {
+                            hidden_f16[size_t(j) * intermediate + row] =
+                                static_cast<_Float16>(fast_situ(gv, uv));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<class TileQuant, bool OpselF16>
+__global__ __launch_bounds__(256, OpselF16 ? 4 : 2) void expert_wmma_repacked_f16_down_coop256(
+        const TileQuant * __restrict__ bank, const _Float16 * __restrict__ hidden_f16, int tokens,
+        const int * __restrict__ expert_jobs, const ExpertTile * __restrict__ tiles,
+        _Float16 * __restrict__ output_f16, const float * __restrict__ exp_scale = nullptr) {
+    constexpr int N_TILE = 256;
+    constexpr int cols = intermediate;
+    constexpr int rows = width;
+    constexpr int k_blocks = cols / 32;
+    constexpr int m_tiles_total = width / 16;
+    constexpr int BM = 4;
+    constexpr int NN = 4;
+    constexpr int SHIFT = (OpselF16 && std::is_same_v<TileQuant, NVFP4Tile16>) ? 5 : 0;
+
+    const ExpertTile tile = tiles[blockIdx.y];
+    const int tile_expert = readfirst_i(tile.expert);
+    if (tile_expert < 0) return;
+    const int tile_count = readfirst_i(tile.count);
+    const int tile_first = readfirst_i(tile.first_job);
+
+    const int wave_id = threadIdx.x >> 5;
+    const int wave_m = wave_id >> 2;
+    const int wave_n = wave_id & 3;
+    const int lane = threadIdx.x & 31;
+    const int a_lane = lane & 15;
+    const int half_wave = lane >> 4;
+    const int c8 = threadIdx.x & 3;
+    const int tok_g = threadIdx.x >> 2;
+
+    alignas(16) __shared__ _Float16 Bs[4][2][16][32];
+    alignas(16) __shared__ _Float16 As[N_TILE][32];
+
+    int * s_idx = reinterpret_cast<int *>(&As[0][0]);
+    if (threadIdx.x < N_TILE) {
+        s_idx[threadIdx.x] = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+    }
+    lds_sync();
+
+    const int raw_r0 = (tok_g < tile_count) ? s_idx[tok_g] : -1;
+    const int raw_r1 = (64 + tok_g < tile_count) ? s_idx[64 + tok_g] : -1;
+    const int raw_r2 = (128 + tok_g < tile_count) ? s_idx[128 + tok_g] : -1;
+    const int raw_r3 = (192 + tok_g < tile_count) ? s_idx[192 + tok_g] : -1;
+    const _Float16 * const a_ptr0 = hidden_f16 + size_t(raw_r0 >= 0 ? raw_r0 : 0) * cols + c8 * 8;
+    const _Float16 * const a_ptr1 = hidden_f16 + size_t(raw_r1 >= 0 ? raw_r1 : 0) * cols + c8 * 8;
+    const _Float16 * const a_ptr2 = hidden_f16 + size_t(raw_r2 >= 0 ? raw_r2 : 0) * cols + c8 * 8;
+    const _Float16 * const a_ptr3 = hidden_f16 + size_t(raw_r3 >= 0 ? raw_r3 : 0) * cols + c8 * 8;
+    const bool valid_r0 = (raw_r0 >= 0);
+    const bool valid_r1 = (raw_r1 >= 0);
+    const bool valid_r2 = (raw_r2 >= 0);
+    const bool valid_r3 = (raw_r3 >= 0);
+    const bool has_h1 = (tile_count > 64);
+    const bool has_h2 = (tile_count > 128);
+    const bool has_h3 = (tile_count > 192);
+    lds_sync();
+
+    const int a_col0 = (c8 ^ ((tok_g >> 1) & 3)) * 8;
+    auto load_a = [&](int kb, uint4 & x0, uint4 & x1, uint4 & x2, uint4 & x3) {
+        const size_t k_off = size_t(kb) * 32;
+        x0 = valid_r0 ? *reinterpret_cast<const uint4 *>(a_ptr0 + k_off) : uint4{0u, 0u, 0u, 0u};
+        if (has_h1) x1 = valid_r1 ? *reinterpret_cast<const uint4 *>(a_ptr1 + k_off) : uint4{0u, 0u, 0u, 0u};
+        if (has_h2) x2 = valid_r2 ? *reinterpret_cast<const uint4 *>(a_ptr2 + k_off) : uint4{0u, 0u, 0u, 0u};
+        if (has_h3) x3 = valid_r3 ? *reinterpret_cast<const uint4 *>(a_ptr3 + k_off) : uint4{0u, 0u, 0u, 0u};
+    };
+    auto store_a = [&](const uint4 & x0, const uint4 & x1, const uint4 & x2, const uint4 & x3) {
+        *reinterpret_cast<uint4 *>(&As[tok_g][a_col0]) = x0;
+        if (has_h1) *reinterpret_cast<uint4 *>(&As[64 + tok_g][a_col0]) = x1;
+        if (has_h2) *reinterpret_cast<uint4 *>(&As[128 + tok_g][a_col0]) = x2;
+        if (has_h3) *reinterpret_cast<uint4 *>(&As[192 + tok_g][a_col0]) = x3;
+    };
+
+    const int coop_mt = blockIdx.x * 8 + wave_id;
+    const TileQuant * const b_tiles = bank + (size_t(tile_expert) * m_tiles_total + readfirst_i(coop_mt)) * k_blocks;
+    using CoopRaw = typename TileCoopRawSelector<TileQuant>::type;
+    const int b_swz = (a_lane >> 1) & 3;
+    const int b_col_lo = (coop_b_c8_lo(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    const int b_col_hi = (coop_b_c8_hi(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    auto store_b = [&](const uint4 & b_lo, const uint4 & b_hi) {
+        *reinterpret_cast<uint4 *>(&Bs[wave_n][wave_m][a_lane][b_col_lo]) = b_lo;
+        *reinterpret_cast<uint4 *>(&Bs[wave_n][wave_m][a_lane][b_col_hi]) = b_hi;
+    };
+
+    {
+        uint4 x0{}, x1{}, x2{}, x3{};
+        load_a(0, x0, x1, x2, x3);
+        const CoopRaw raw0 = load_coop_b(b_tiles[0], a_lane, half_wave);
+        store_a(x0, x1, x2, x3);
+        store_b(unpack_coop_b_lo_ps<SHIFT>(raw0), unpack_coop_b_hi_ps<SHIFT>(raw0));
+    }
+    lds_sync();
+
+    const int row_a0 = wave_n * 16 + a_lane;
+    const int row_a1 = (4 + wave_n) * 16 + a_lane;
+    const int row_a2 = (8 + wave_n) * 16 + a_lane;
+    const int row_a3 = (12 + wave_n) * 16 + a_lane;
+    const bool do_n0 = (wave_n * 16 < tile_count);
+    const bool do_n1 = ((4 + wave_n) * 16 < tile_count);
+    const bool do_n2 = ((8 + wave_n) * 16 < tile_count);
+    const bool do_n3 = ((12 + wave_n) * 16 < tile_count);
+    using Half16 = _Float16 __attribute__((ext_vector_type(16)));
+    Half16 acc_pk[OpselF16 ? 2 : 1][OpselF16 ? NN : 1]{};
+    InklingAccumulator acc[OpselF16 ? 1 : BM][OpselF16 ? 1 : NN]{};
+
+    auto compute_kk = [&](int kk, auto has_n1_tag, auto has_n2_tag, auto has_n3_tag) {
+        constexpr bool HasN1 = decltype(has_n1_tag)::value;
+        constexpr bool HasN2 = decltype(has_n2_tag)::value;
+        constexpr bool HasN3 = decltype(has_n3_tag)::value;
+        const auto a0 = inkling_load_frag_swz32(As, row_a0, kk);
+        InklingHalfFragment a1{}, a2{}, a3{};
+        if constexpr (HasN1) a1 = inkling_load_frag_swz32(As, row_a1, kk);
+        if constexpr (HasN2) a2 = inkling_load_frag_swz32(As, row_a2, kk);
+        if constexpr (HasN3) a3 = inkling_load_frag_swz32(As, row_a3, kk);
+        const auto b0 = inkling_load_frag_swz32(Bs[0][wave_m], a_lane, kk);
+        const auto b1 = inkling_load_frag_swz32(Bs[1][wave_m], a_lane, kk);
+        sched_barrier0();
+        if constexpr (OpselF16) {
+#if defined(__HIP_DEVICE_COMPILE__)
+            acc_pk[0][0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a0, b0, acc_pk[0][0], false);
+            if constexpr (HasN1) acc_pk[0][1] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a1, b0, acc_pk[0][1], false);
+            if constexpr (HasN2) acc_pk[0][2] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a2, b0, acc_pk[0][2], false);
+            if constexpr (HasN3) acc_pk[0][3] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a3, b0, acc_pk[0][3], false);
+            sched_barrier0();
+            const auto b2 = inkling_load_frag_swz32(Bs[2][wave_m], a_lane, kk);
+            sched_barrier0();
+            acc_pk[1][0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a0, b2, acc_pk[1][0], false);
+            if constexpr (HasN1) acc_pk[1][1] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a1, b2, acc_pk[1][1], false);
+            if constexpr (HasN2) acc_pk[1][2] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a2, b2, acc_pk[1][2], false);
+            if constexpr (HasN3) acc_pk[1][3] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a3, b2, acc_pk[1][3], false);
+            sched_barrier0();
+            const auto b3 = inkling_load_frag_swz32(Bs[3][wave_m], a_lane, kk);
+            sched_barrier0();
+            acc_pk[0][0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a0, b1, acc_pk[0][0], true);
+            if constexpr (HasN1) acc_pk[0][1] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a1, b1, acc_pk[0][1], true);
+            if constexpr (HasN2) acc_pk[0][2] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a2, b1, acc_pk[0][2], true);
+            if constexpr (HasN3) acc_pk[0][3] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a3, b1, acc_pk[0][3], true);
+            sched_barrier0();
+            acc_pk[1][0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a0, b3, acc_pk[1][0], true);
+            if constexpr (HasN1) acc_pk[1][1] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a1, b3, acc_pk[1][1], true);
+            if constexpr (HasN2) acc_pk[1][2] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a2, b3, acc_pk[1][2], true);
+            if constexpr (HasN3) acc_pk[1][3] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a3, b3, acc_pk[1][3], true);
+            sched_barrier0();
+#endif
+        } else {
+            acc[0][0] = inkling_wmma_mma(a0, b0, acc[0][0]);
+            if constexpr (HasN1) acc[0][1] = inkling_wmma_mma(a1, b0, acc[0][1]);
+            if constexpr (HasN2) acc[0][2] = inkling_wmma_mma(a2, b0, acc[0][2]);
+            if constexpr (HasN3) acc[0][3] = inkling_wmma_mma(a3, b0, acc[0][3]);
+            sched_barrier0();
+            const auto b2 = inkling_load_frag_swz32(Bs[2][wave_m], a_lane, kk);
+            sched_barrier0();
+            acc[1][0] = inkling_wmma_mma(a0, b1, acc[1][0]);
+            if constexpr (HasN1) acc[1][1] = inkling_wmma_mma(a1, b1, acc[1][1]);
+            if constexpr (HasN2) acc[1][2] = inkling_wmma_mma(a2, b1, acc[1][2]);
+            if constexpr (HasN3) acc[1][3] = inkling_wmma_mma(a3, b1, acc[1][3]);
+            sched_barrier0();
+            const auto b3 = inkling_load_frag_swz32(Bs[3][wave_m], a_lane, kk);
+            sched_barrier0();
+            acc[2][0] = inkling_wmma_mma(a0, b2, acc[2][0]);
+            if constexpr (HasN1) acc[2][1] = inkling_wmma_mma(a1, b2, acc[2][1]);
+            if constexpr (HasN2) acc[2][2] = inkling_wmma_mma(a2, b2, acc[2][2]);
+            if constexpr (HasN3) acc[2][3] = inkling_wmma_mma(a3, b2, acc[2][3]);
+            sched_barrier0();
+            acc[3][0] = inkling_wmma_mma(a0, b3, acc[3][0]);
+            if constexpr (HasN1) acc[3][1] = inkling_wmma_mma(a1, b3, acc[3][1]);
+            if constexpr (HasN2) acc[3][2] = inkling_wmma_mma(a2, b3, acc[3][2]);
+            if constexpr (HasN3) acc[3][3] = inkling_wmma_mma(a3, b3, acc[3][3]);
+            sched_barrier0();
+        }
+    };
+
+    #pragma nounroll
+    for (int kb = 0; ; ++kb) {
+        const bool has_next = (kb + 1 < k_blocks);
+        uint4 x0{}, x1{}, x2{}, x3{};
+        CoopRaw raw_nxt{};
+        if (has_next) {
+            load_a(kb + 1, x0, x1, x2, x3);
+            raw_nxt = load_coop_b(b_tiles[kb + 1], a_lane, half_wave);
+        }
+        if (do_n3) {
+            compute_kk(0, std::true_type{}, std::true_type{}, std::true_type{});
+            compute_kk(16, std::true_type{}, std::true_type{}, std::true_type{});
+        } else if (do_n2) {
+            compute_kk(0, std::true_type{}, std::true_type{}, std::false_type{});
+            compute_kk(16, std::true_type{}, std::true_type{}, std::false_type{});
+        } else if (do_n1) {
+            compute_kk(0, std::true_type{}, std::false_type{}, std::false_type{});
+            compute_kk(16, std::true_type{}, std::false_type{}, std::false_type{});
+        } else if (do_n0) {
+            compute_kk(0, std::false_type{}, std::false_type{}, std::false_type{});
+            compute_kk(16, std::false_type{}, std::false_type{}, std::false_type{});
+        }
+        if (!has_next) break;
+        const uint4 b_lo = unpack_coop_b_lo_ps<SHIFT>(raw_nxt);
+        const uint4 b_hi = unpack_coop_b_hi_ps<SHIFT>(raw_nxt);
+        lds_sync();
+        store_a(x0, x1, x2, x3);
+        store_b(b_lo, b_hi);
+        lds_sync();
+    }
+
+    lds_sync();
+    int * s_jobs = reinterpret_cast<int *>(&As[0][0]);
+    if (threadIdx.x < N_TILE) {
+        s_jobs[threadIdx.x] = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+    }
+    lds_sync();
+
+    const float es = (std::is_same_v<TileQuant, NVFP4Tile16> && exp_scale)
+        ? (exp_scale[tile_expert] * float(1 << SHIFT)) : 1.0f;
+    const int row_base = blockIdx.x * 128 + wave_m * 64 + a_lane;
+    #pragma unroll
+    for (int in = 0; in < NN; ++in) {
+        if ((in == 0 && do_n0) || (in == 1 && do_n1) || (in == 2 && do_n2) || (in == 3 && do_n3)) {
+            const int c_base = (in * 4 + wave_n) * 16;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int tok = c_base + 2 * i + half_wave;
+                const int j = (tok < tile_count) ? s_jobs[tok] : -1;
+                if (j >= 0) {
+                    #pragma unroll
+                    for (int bm = 0; bm < BM; ++bm) {
+                        const int row = row_base + bm * 16;
+                        const float val = OpselF16
+                            ? float(acc_pk[bm >> 1][in][2 * i + (bm & 1)])
+                            : acc[bm][in][i];
+                        if constexpr (std::is_same_v<TileQuant, NVFP4Tile16>) {
+                            output_f16[size_t(j) * rows + row] = static_cast<_Float16>(val * es);
+                        } else {
+                            output_f16[size_t(j) * rows + row] = static_cast<_Float16>(val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<class TileQuant, int N_TILE>
+__global__ __launch_bounds__(256, N_TILE == 256 ? 2 : 4) void expert_wmma_repacked_f16_gate_coop_clean(
+        const TileQuant * __restrict__ bank, const _Float16 * __restrict__ input_f16, int tokens,
+        const int * __restrict__ expert_jobs, const ExpertTile * __restrict__ tiles,
+        _Float16 * __restrict__ hidden_f16, const float * __restrict__ exp_scale = nullptr) {
     constexpr int cols = width;
     constexpr int matrix_rows = 2 * intermediate;
     constexpr int k_blocks = cols / 32;
@@ -4033,40 +5913,27 @@ __global__ __launch_bounds__(256, N_TILE == 192 ? 4 : 8) void expert_wmma_repack
     }
     lds_sync();
 
-    const int raw_r0 = (tok_g < tile_count) ? s_idx[tok_g] : -1;
-    const int raw_r1 = (NN > 1 && 64 + tok_g < tile_count) ? s_idx[64 + tok_g] : -1;
-    const int raw_r2 = (NN > 2 && 128 + tok_g < tile_count) ? s_idx[128 + tok_g] : -1;
-    const _Float16 * const a_ptr0 = (raw_r0 >= 0) ? (input_f16 + size_t(raw_r0) * cols + c8 * 8) : nullptr;
-    const _Float16 * const a_ptr1 = (raw_r1 >= 0) ? (input_f16 + size_t(raw_r1) * cols + c8 * 8) : nullptr;
-    const _Float16 * const a_ptr2 = (raw_r2 >= 0) ? (input_f16 + size_t(raw_r2) * cols + c8 * 8) : nullptr;
-    const bool has_half1 = (NN > 1) && (tile_count > 64);
-    const bool has_half2 = (NN > 2) && (tile_count > 128);
+    int rr[NN];
+    const _Float16 * ap[NN];
+    #pragma unroll
+    for (int n = 0; n < NN; ++n) {
+        rr[n] = (n * 64 + tok_g < tile_count) ? s_idx[n * 64 + tok_g] : -1;
+        ap[n] = input_f16 + size_t(rr[n] >= 0 ? rr[n] : 0) * cols + c8 * 8;
+    }
     lds_sync();
 
     const int a_col0 = (c8 ^ ((tok_g >> 1) & 3)) * 8;
-    const int a_col1 = (c8 ^ (((64 + tok_g) >> 1) & 3)) * 8;
-    const int a_col2 = (c8 ^ (((128 + tok_g) >> 1) & 3)) * 8;
-    auto load_a = [&](int kb, uint4 & x0, uint4 & x1, uint4 & x2) {
+    auto load_a = [&](int kb, uint4 (&x)[NN]) {
         const size_t k_off = size_t(kb) * 32;
-        x0 = a_ptr0 ? *reinterpret_cast<const uint4 *>(a_ptr0 + k_off) : uint4{0u, 0u, 0u, 0u};
-        if constexpr (NN > 1) {
-            if (has_half1) {
-                x1 = a_ptr1 ? *reinterpret_cast<const uint4 *>(a_ptr1 + k_off) : uint4{0u, 0u, 0u, 0u};
-            }
-        }
-        if constexpr (NN > 2) {
-            if (has_half2) {
-                x2 = a_ptr2 ? *reinterpret_cast<const uint4 *>(a_ptr2 + k_off) : uint4{0u, 0u, 0u, 0u};
-            }
+        #pragma unroll
+        for (int n = 0; n < NN; ++n) {
+            x[n] = (rr[n] >= 0) ? *reinterpret_cast<const uint4 *>(ap[n] + k_off) : uint4{0u, 0u, 0u, 0u};
         }
     };
-    auto store_a = [&](const uint4 & x0, const uint4 & x1, const uint4 & x2) {
-        *reinterpret_cast<uint4 *>(&As[tok_g][a_col0]) = x0;
-        if constexpr (NN > 1) {
-            if (has_half1) *reinterpret_cast<uint4 *>(&As[64 + tok_g][a_col1]) = x1;
-        }
-        if constexpr (NN > 2) {
-            if (has_half2) *reinterpret_cast<uint4 *>(&As[128 + tok_g][a_col2]) = x2;
+    auto store_a = [&](const uint4 (&x)[NN]) {
+        #pragma unroll
+        for (int n = 0; n < NN; ++n) {
+            *reinterpret_cast<uint4 *>(&As[n * 64 + tok_g][a_col0]) = x[n];
         }
     };
 
@@ -4086,85 +5953,61 @@ __global__ __launch_bounds__(256, N_TILE == 192 ? 4 : 8) void expert_wmma_repack
     };
 
     {
-        uint4 x0{}, x1{}, x2{};
-        load_a(0, x0, x1, x2);
+        uint4 x0[NN];
+        load_a(0, x0);
         const CoopRaw raw0 = load_coop_b(b_tiles[0], a_lane, half_wave);
-        store_a(x0, x1, x2);
+        store_a(x0);
         store_b(unpack_coop_b_lo(raw0), unpack_coop_b_hi(raw0));
     }
     lds_sync();
 
-    const int row_a0 = wave_n * 16 + a_lane;
-    const int row_a1 = (4 + wave_n) * 16 + a_lane;
-    const int row_a2 = (8 + wave_n) * 16 + a_lane;
-    const bool do_n0 = (wave_n * 16 < tile_count);
-    const bool do_n1 = (NN > 1) && ((4 + wave_n) * 16 < tile_count);
-    const bool do_n2 = (NN > 2) && ((8 + wave_n) * 16 < tile_count);
+    int ra[NN];
+    #pragma unroll
+    for (int n = 0; n < NN; ++n) ra[n] = (n * 4 + wave_n) * 16 + a_lane;
     InklingAccumulator acc_g[BM][NN]{};
     InklingAccumulator acc_u[BM][NN]{};
 
-    auto compute_kk = [&](int kk, auto has_n1_tag, auto has_n2_tag) {
-        constexpr bool HasN1 = decltype(has_n1_tag)::value;
-        constexpr bool HasN2 = decltype(has_n2_tag)::value;
-        const auto a0 = inkling_load_frag_swz32(As, row_a0, kk);
-        InklingHalfFragment a1{}, a2{};
-        if constexpr (NN > 1) { if constexpr (HasN1) a1 = inkling_load_frag_swz32(As, row_a1, kk); }
-        if constexpr (NN > 2) { if constexpr (HasN2) a2 = inkling_load_frag_swz32(As, row_a2, kk); }
+    auto compute_kk = [&](int kk) {
+        InklingHalfFragment a[NN];
+        #pragma unroll
+        for (int n = 0; n < NN; ++n) a[n] = inkling_load_frag_swz32(As, ra[n], kk);
         const auto bg0 = inkling_load_frag_swz32(Bs[0][wave_m], a_lane, kk);
         const auto bu0 = inkling_load_frag_swz32(Bs[1][wave_m], a_lane, kk);
         sched_barrier0();
-        acc_g[0][0] = inkling_wmma_mma(a0, bg0, acc_g[0][0]);
-        if constexpr (NN > 1) { if constexpr (HasN1) acc_g[0][1] = inkling_wmma_mma(a1, bg0, acc_g[0][1]); }
-        if constexpr (NN > 2) { if constexpr (HasN2) acc_g[0][2] = inkling_wmma_mma(a2, bg0, acc_g[0][2]); }
+        #pragma unroll
+        for (int n = 0; n < NN; ++n) acc_g[0][n] = inkling_wmma_mma(a[n], bg0, acc_g[0][n]);
         sched_barrier0();
         const auto bg1 = inkling_load_frag_swz32(Bs[2][wave_m], a_lane, kk);
         sched_barrier0();
-        acc_u[0][0] = inkling_wmma_mma(a0, bu0, acc_u[0][0]);
-        if constexpr (NN > 1) { if constexpr (HasN1) acc_u[0][1] = inkling_wmma_mma(a1, bu0, acc_u[0][1]); }
-        if constexpr (NN > 2) { if constexpr (HasN2) acc_u[0][2] = inkling_wmma_mma(a2, bu0, acc_u[0][2]); }
+        #pragma unroll
+        for (int n = 0; n < NN; ++n) acc_u[0][n] = inkling_wmma_mma(a[n], bu0, acc_u[0][n]);
         sched_barrier0();
         const auto bu1 = inkling_load_frag_swz32(Bs[3][wave_m], a_lane, kk);
         sched_barrier0();
-        acc_g[1][0] = inkling_wmma_mma(a0, bg1, acc_g[1][0]);
-        if constexpr (NN > 1) { if constexpr (HasN1) acc_g[1][1] = inkling_wmma_mma(a1, bg1, acc_g[1][1]); }
-        if constexpr (NN > 2) { if constexpr (HasN2) acc_g[1][2] = inkling_wmma_mma(a2, bg1, acc_g[1][2]); }
+        #pragma unroll
+        for (int n = 0; n < NN; ++n) acc_g[1][n] = inkling_wmma_mma(a[n], bg1, acc_g[1][n]);
         sched_barrier0();
-        acc_u[1][0] = inkling_wmma_mma(a0, bu1, acc_u[1][0]);
-        if constexpr (NN > 1) { if constexpr (HasN1) acc_u[1][1] = inkling_wmma_mma(a1, bu1, acc_u[1][1]); }
-        if constexpr (NN > 2) { if constexpr (HasN2) acc_u[1][2] = inkling_wmma_mma(a2, bu1, acc_u[1][2]); }
+        #pragma unroll
+        for (int n = 0; n < NN; ++n) acc_u[1][n] = inkling_wmma_mma(a[n], bu1, acc_u[1][n]);
         sched_barrier0();
     };
 
     #pragma nounroll
     for (int kb = 0; ; ++kb) {
         const bool has_next = (kb + 1 < k_blocks);
-        uint4 x_nxt0{}, x_nxt1{}, x_nxt2{};
+        uint4 xn[NN]{};
         CoopRaw raw_nxt{};
         if (has_next) {
-            load_a(kb + 1, x_nxt0, x_nxt1, x_nxt2);
+            load_a(kb + 1, xn);
             raw_nxt = load_coop_b(b_tiles[kb + 1], a_lane, half_wave);
         }
-        if constexpr (NN == 3) {
-            if (do_n2) compute_kk(0, std::true_type{}, std::true_type{});
-            else if (do_n1) compute_kk(0, std::true_type{}, std::false_type{});
-            else compute_kk(0, std::false_type{}, std::false_type{});
-            if (do_n2) compute_kk(16, std::true_type{}, std::true_type{});
-            else if (do_n1) compute_kk(16, std::true_type{}, std::false_type{});
-            else compute_kk(16, std::false_type{}, std::false_type{});
-        } else if constexpr (NN == 2) {
-            if (do_n1) compute_kk(0, std::true_type{}, std::false_type{});
-            else compute_kk(0, std::false_type{}, std::false_type{});
-            if (do_n1) compute_kk(16, std::true_type{}, std::false_type{});
-            else compute_kk(16, std::false_type{}, std::false_type{});
-        } else {
-            if (do_n0) compute_kk(0, std::false_type{}, std::false_type{});
-            if (do_n0) compute_kk(16, std::false_type{}, std::false_type{});
-        }
+        compute_kk(0);
+        compute_kk(16);
         if (!has_next) break;
         const uint4 b_lo = unpack_coop_b_lo(raw_nxt);
         const uint4 b_hi = unpack_coop_b_hi(raw_nxt);
         lds_sync();
-        store_a(x_nxt0, x_nxt1, x_nxt2);
+        store_a(xn);
         store_b(b_lo, b_hi);
         lds_sync();
     }
@@ -4177,19 +6020,23 @@ __global__ __launch_bounds__(256, N_TILE == 192 ? 4 : 8) void expert_wmma_repack
     }
     lds_sync();
 
+    const float es = (std::is_same_v<TileQuant, NVFP4Tile16> && exp_scale) ? exp_scale[tile_expert] : 1.0f;
     const int row_base = blockIdx.x * 64 + wave_m * 32 + a_lane;
     #pragma unroll
     for (int in = 0; in < NN; ++in) {
-        if ((in == 0) || (NN > 1 && in == 1 && has_half1) || (NN > 2 && in == 2 && has_half2)) {
-            const int c_base = (in * 4 + wave_n) * 16;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int tok = c_base + 2 * i + half_wave;
-                const int j = (tok < tile_count) ? s_jobs[tok] : -1;
-                if (j >= 0) {
-                    #pragma unroll
-                    for (int bm = 0; bm < BM; ++bm) {
-                        const int row = row_base + bm * 16;
+        const int c_base = (in * 4 + wave_n) * 16;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tok = c_base + 2 * i + half_wave;
+            const int j = (tok < tile_count) ? s_jobs[tok] : -1;
+            if (j >= 0) {
+                #pragma unroll
+                for (int bm = 0; bm < BM; ++bm) {
+                    const int row = row_base + bm * 16;
+                    if constexpr (std::is_same_v<TileQuant, NVFP4Tile16>) {
+                        hidden_f16[size_t(j) * intermediate + row] =
+                            static_cast<_Float16>(fast_situ(acc_g[bm][in][i] * es, acc_u[bm][in][i] * es));
+                    } else {
                         hidden_f16[size_t(j) * intermediate + row] =
                             static_cast<_Float16>(fast_situ(acc_g[bm][in][i], acc_u[bm][in][i]));
                     }
@@ -4200,9 +6047,10 @@ __global__ __launch_bounds__(256, N_TILE == 192 ? 4 : 8) void expert_wmma_repack
 }
 
 template<class TileQuant, int N_TILE>
-__global__ __launch_bounds__(256, N_TILE == 192 ? 4 : 8) void expert_wmma_repacked_f16_down_coop(
-        const TileQuant * bank, const _Float16 * hidden_f16, int tokens,
-        const int * expert_jobs, const ExpertTile * tiles, _Float16 * output_f16) {
+__global__ __launch_bounds__(256, N_TILE == 256 ? 2 : 4) void expert_wmma_repacked_f16_down_coop_clean(
+        const TileQuant * __restrict__ bank, const _Float16 * __restrict__ hidden_f16, int tokens,
+        const int * __restrict__ expert_jobs, const ExpertTile * __restrict__ tiles,
+        _Float16 * __restrict__ output_f16, const float * __restrict__ exp_scale = nullptr) {
     constexpr int cols = intermediate;
     constexpr int rows = width;
     constexpr int k_blocks = cols / 32;
@@ -4235,40 +6083,27 @@ __global__ __launch_bounds__(256, N_TILE == 192 ? 4 : 8) void expert_wmma_repack
     }
     lds_sync();
 
-    const int raw_r0 = (tok_g < tile_count) ? s_idx[tok_g] : -1;
-    const int raw_r1 = (NN > 1 && 64 + tok_g < tile_count) ? s_idx[64 + tok_g] : -1;
-    const int raw_r2 = (NN > 2 && 128 + tok_g < tile_count) ? s_idx[128 + tok_g] : -1;
-    const _Float16 * const a_ptr0 = (raw_r0 >= 0) ? (hidden_f16 + size_t(raw_r0) * cols + c8 * 8) : nullptr;
-    const _Float16 * const a_ptr1 = (raw_r1 >= 0) ? (hidden_f16 + size_t(raw_r1) * cols + c8 * 8) : nullptr;
-    const _Float16 * const a_ptr2 = (raw_r2 >= 0) ? (hidden_f16 + size_t(raw_r2) * cols + c8 * 8) : nullptr;
-    const bool has_half1 = (NN > 1) && (tile_count > 64);
-    const bool has_half2 = (NN > 2) && (tile_count > 128);
+    int rr[NN];
+    const _Float16 * ap[NN];
+    #pragma unroll
+    for (int n = 0; n < NN; ++n) {
+        rr[n] = (n * 64 + tok_g < tile_count) ? s_idx[n * 64 + tok_g] : -1;
+        ap[n] = hidden_f16 + size_t(rr[n] >= 0 ? rr[n] : 0) * cols + c8 * 8;
+    }
     lds_sync();
 
     const int a_col0 = (c8 ^ ((tok_g >> 1) & 3)) * 8;
-    const int a_col1 = (c8 ^ (((64 + tok_g) >> 1) & 3)) * 8;
-    const int a_col2 = (c8 ^ (((128 + tok_g) >> 1) & 3)) * 8;
-    auto load_a = [&](int kb, uint4 & x0, uint4 & x1, uint4 & x2) {
+    auto load_a = [&](int kb, uint4 (&x)[NN]) {
         const size_t k_off = size_t(kb) * 32;
-        x0 = a_ptr0 ? *reinterpret_cast<const uint4 *>(a_ptr0 + k_off) : uint4{0u, 0u, 0u, 0u};
-        if constexpr (NN > 1) {
-            if (has_half1) {
-                x1 = a_ptr1 ? *reinterpret_cast<const uint4 *>(a_ptr1 + k_off) : uint4{0u, 0u, 0u, 0u};
-            }
-        }
-        if constexpr (NN > 2) {
-            if (has_half2) {
-                x2 = a_ptr2 ? *reinterpret_cast<const uint4 *>(a_ptr2 + k_off) : uint4{0u, 0u, 0u, 0u};
-            }
+        #pragma unroll
+        for (int n = 0; n < NN; ++n) {
+            x[n] = (rr[n] >= 0) ? *reinterpret_cast<const uint4 *>(ap[n] + k_off) : uint4{0u, 0u, 0u, 0u};
         }
     };
-    auto store_a = [&](const uint4 & x0, const uint4 & x1, const uint4 & x2) {
-        *reinterpret_cast<uint4 *>(&As[tok_g][a_col0]) = x0;
-        if constexpr (NN > 1) {
-            if (has_half1) *reinterpret_cast<uint4 *>(&As[64 + tok_g][a_col1]) = x1;
-        }
-        if constexpr (NN > 2) {
-            if (has_half2) *reinterpret_cast<uint4 *>(&As[128 + tok_g][a_col2]) = x2;
+    auto store_a = [&](const uint4 (&x)[NN]) {
+        #pragma unroll
+        for (int n = 0; n < NN; ++n) {
+            *reinterpret_cast<uint4 *>(&As[n * 64 + tok_g][a_col0]) = x[n];
         }
     };
 
@@ -4284,84 +6119,60 @@ __global__ __launch_bounds__(256, N_TILE == 192 ? 4 : 8) void expert_wmma_repack
     };
 
     {
-        uint4 x0{}, x1{}, x2{};
-        load_a(0, x0, x1, x2);
+        uint4 x0[NN];
+        load_a(0, x0);
         const CoopRaw raw0 = load_coop_b(b_tiles[0], a_lane, half_wave);
-        store_a(x0, x1, x2);
+        store_a(x0);
         store_b(unpack_coop_b_lo(raw0), unpack_coop_b_hi(raw0));
     }
     lds_sync();
 
-    const int row_a0 = wave_n * 16 + a_lane;
-    const int row_a1 = (4 + wave_n) * 16 + a_lane;
-    const int row_a2 = (8 + wave_n) * 16 + a_lane;
-    const bool do_n0 = (wave_n * 16 < tile_count);
-    const bool do_n1 = (NN > 1) && ((4 + wave_n) * 16 < tile_count);
-    const bool do_n2 = (NN > 2) && ((8 + wave_n) * 16 < tile_count);
+    int ra[NN];
+    #pragma unroll
+    for (int n = 0; n < NN; ++n) ra[n] = (n * 4 + wave_n) * 16 + a_lane;
     InklingAccumulator acc[BM][NN]{};
 
-    auto compute_kk = [&](int kk, auto has_n1_tag, auto has_n2_tag) {
-        constexpr bool HasN1 = decltype(has_n1_tag)::value;
-        constexpr bool HasN2 = decltype(has_n2_tag)::value;
-        const auto a0 = inkling_load_frag_swz32(As, row_a0, kk);
-        InklingHalfFragment a1{}, a2{};
-        if constexpr (NN > 1) { if constexpr (HasN1) a1 = inkling_load_frag_swz32(As, row_a1, kk); }
-        if constexpr (NN > 2) { if constexpr (HasN2) a2 = inkling_load_frag_swz32(As, row_a2, kk); }
+    auto compute_kk = [&](int kk) {
+        InklingHalfFragment a[NN];
+        #pragma unroll
+        for (int n = 0; n < NN; ++n) a[n] = inkling_load_frag_swz32(As, ra[n], kk);
         const auto b0 = inkling_load_frag_swz32(Bs[0][wave_m], a_lane, kk);
         const auto b1 = inkling_load_frag_swz32(Bs[1][wave_m], a_lane, kk);
         sched_barrier0();
-        acc[0][0] = inkling_wmma_mma(a0, b0, acc[0][0]);
-        if constexpr (NN > 1) { if constexpr (HasN1) acc[0][1] = inkling_wmma_mma(a1, b0, acc[0][1]); }
-        if constexpr (NN > 2) { if constexpr (HasN2) acc[0][2] = inkling_wmma_mma(a2, b0, acc[0][2]); }
+        #pragma unroll
+        for (int n = 0; n < NN; ++n) acc[0][n] = inkling_wmma_mma(a[n], b0, acc[0][n]);
         sched_barrier0();
         const auto b2 = inkling_load_frag_swz32(Bs[2][wave_m], a_lane, kk);
         sched_barrier0();
-        acc[1][0] = inkling_wmma_mma(a0, b1, acc[1][0]);
-        if constexpr (NN > 1) { if constexpr (HasN1) acc[1][1] = inkling_wmma_mma(a1, b1, acc[1][1]); }
-        if constexpr (NN > 2) { if constexpr (HasN2) acc[1][2] = inkling_wmma_mma(a2, b1, acc[1][2]); }
+        #pragma unroll
+        for (int n = 0; n < NN; ++n) acc[1][n] = inkling_wmma_mma(a[n], b1, acc[1][n]);
         sched_barrier0();
         const auto b3 = inkling_load_frag_swz32(Bs[3][wave_m], a_lane, kk);
         sched_barrier0();
-        acc[2][0] = inkling_wmma_mma(a0, b2, acc[2][0]);
-        if constexpr (NN > 1) { if constexpr (HasN1) acc[2][1] = inkling_wmma_mma(a1, b2, acc[2][1]); }
-        if constexpr (NN > 2) { if constexpr (HasN2) acc[2][2] = inkling_wmma_mma(a2, b2, acc[2][2]); }
+        #pragma unroll
+        for (int n = 0; n < NN; ++n) acc[2][n] = inkling_wmma_mma(a[n], b2, acc[2][n]);
         sched_barrier0();
-        acc[3][0] = inkling_wmma_mma(a0, b3, acc[3][0]);
-        if constexpr (NN > 1) { if constexpr (HasN1) acc[3][1] = inkling_wmma_mma(a1, b3, acc[3][1]); }
-        if constexpr (NN > 2) { if constexpr (HasN2) acc[3][2] = inkling_wmma_mma(a2, b3, acc[3][2]); }
+        #pragma unroll
+        for (int n = 0; n < NN; ++n) acc[3][n] = inkling_wmma_mma(a[n], b3, acc[3][n]);
         sched_barrier0();
     };
 
     #pragma nounroll
     for (int kb = 0; ; ++kb) {
         const bool has_next = (kb + 1 < k_blocks);
-        uint4 x_nxt0{}, x_nxt1{}, x_nxt2{};
+        uint4 xn[NN]{};
         CoopRaw raw_nxt{};
         if (has_next) {
-            load_a(kb + 1, x_nxt0, x_nxt1, x_nxt2);
+            load_a(kb + 1, xn);
             raw_nxt = load_coop_b(b_tiles[kb + 1], a_lane, half_wave);
         }
-        if constexpr (NN == 3) {
-            if (do_n2) compute_kk(0, std::true_type{}, std::true_type{});
-            else if (do_n1) compute_kk(0, std::true_type{}, std::false_type{});
-            else compute_kk(0, std::false_type{}, std::false_type{});
-            if (do_n2) compute_kk(16, std::true_type{}, std::true_type{});
-            else if (do_n1) compute_kk(16, std::true_type{}, std::false_type{});
-            else compute_kk(16, std::false_type{}, std::false_type{});
-        } else if constexpr (NN == 2) {
-            if (do_n1) compute_kk(0, std::true_type{}, std::false_type{});
-            else compute_kk(0, std::false_type{}, std::false_type{});
-            if (do_n1) compute_kk(16, std::true_type{}, std::false_type{});
-            else compute_kk(16, std::false_type{}, std::false_type{});
-        } else {
-            if (do_n0) compute_kk(0, std::false_type{}, std::false_type{});
-            if (do_n0) compute_kk(16, std::false_type{}, std::false_type{});
-        }
+        compute_kk(0);
+        compute_kk(16);
         if (!has_next) break;
         const uint4 b_lo = unpack_coop_b_lo(raw_nxt);
         const uint4 b_hi = unpack_coop_b_hi(raw_nxt);
         lds_sync();
-        store_a(x_nxt0, x_nxt1, x_nxt2);
+        store_a(xn);
         store_b(b_lo, b_hi);
         lds_sync();
     }
@@ -4374,20 +6185,1457 @@ __global__ __launch_bounds__(256, N_TILE == 192 ? 4 : 8) void expert_wmma_repack
     }
     lds_sync();
 
+    const float es = (std::is_same_v<TileQuant, NVFP4Tile16> && exp_scale) ? exp_scale[tile_expert] : 1.0f;
     const int row_base = blockIdx.x * 128 + wave_m * 64 + a_lane;
     #pragma unroll
     for (int in = 0; in < NN; ++in) {
-        if ((in == 0) || (NN > 1 && in == 1 && has_half1) || (NN > 2 && in == 2 && has_half2)) {
-            const int c_base = (in * 4 + wave_n) * 16;
+        const int c_base = (in * 4 + wave_n) * 16;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tok = c_base + 2 * i + half_wave;
+            const int j = (tok < tile_count) ? s_jobs[tok] : -1;
+            if (j >= 0) {
+                #pragma unroll
+                for (int bm = 0; bm < BM; ++bm) {
+                    const int row = row_base + bm * 16;
+                    if constexpr (std::is_same_v<TileQuant, NVFP4Tile16>) {
+                        output_f16[size_t(j) * rows + row] = static_cast<_Float16>(acc[bm][in][i] * es);
+                    } else {
+                        output_f16[size_t(j) * rows + row] = static_cast<_Float16>(acc[bm][in][i]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<class TileQuant>
+__global__ __launch_bounds__(256, 4) void expert_wmma_repacked_f16_gate_m128_n64(
+        const TileQuant * __restrict__ bank, const _Float16 * __restrict__ input_f16, int tokens,
+        const int * __restrict__ expert_jobs, const ExpertTile * __restrict__ tiles,
+        _Float16 * __restrict__ hidden_f16, const float * __restrict__ exp_scale = nullptr) {
+    constexpr int cols = width;
+    constexpr int matrix_rows = 2 * intermediate;
+    constexpr int k_blocks = cols / 32;
+    constexpr int m_tiles_total = matrix_rows / 16;
+    constexpr int up_tile_offset = (intermediate / 16) * k_blocks;
+    static_assert(intermediate % 128 == 0);
+
+    const ExpertTile tile = tiles[blockIdx.y];
+    const int tile_expert = readfirst_i(tile.expert);
+    if (tile_expert < 0) return;
+    const int tile_count = readfirst_i(tile.count);
+    const int tile_first = readfirst_i(tile.first_job);
+
+    const int wave_id = threadIdx.x >> 5;
+    const int wave_m = wave_id >> 1;
+    const int wave_n = wave_id & 1;
+    const int lane = threadIdx.x & 31;
+    const int a_lane = lane & 15;
+    const int half_wave = lane >> 4;
+    const int c8 = threadIdx.x & 3;
+    const int tok_g = threadIdx.x >> 2;
+
+    alignas(16) __shared__ _Float16 Bs[4][4][16][32];
+    alignas(16) __shared__ _Float16 As[64][32];
+
+    int * s_idx = reinterpret_cast<int *>(&As[0][0]);
+    if (threadIdx.x < 64) {
+        const int job = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+        s_idx[threadIdx.x] = (job >= 0) ? (job / routes) : -1;
+    }
+    lds_sync();
+    const int r0 = (tok_g < tile_count) ? s_idx[tok_g] : -1;
+    const _Float16 * const ap0 = input_f16 + size_t(r0 >= 0 ? r0 : 0) * cols + c8 * 8;
+    lds_sync();
+
+    const int a_col0 = (c8 ^ ((tok_g >> 1) & 3)) * 8;
+    const int coop_mt = blockIdx.x * 8 + wave_m * 2 + wave_n;
+    const TileQuant * const bg_tiles = bank + (size_t(tile_expert) * m_tiles_total + readfirst_i(coop_mt)) * k_blocks;
+    const TileQuant * const bu_tiles = bg_tiles + up_tile_offset;
+    using CoopRaw = typename TileCoopRawSelector<TileQuant>::type;
+    const int b_swz = (a_lane >> 1) & 3;
+    const int b_col_lo = (coop_b_c8_lo(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    const int b_col_hi = (coop_b_c8_hi(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    auto store_b = [&](const CoopRaw & rg, const CoopRaw & ru) {
+        *reinterpret_cast<uint4 *>(&Bs[wave_n * 2 + 0][wave_m][a_lane][b_col_lo]) = unpack_coop_b_lo(rg);
+        *reinterpret_cast<uint4 *>(&Bs[wave_n * 2 + 0][wave_m][a_lane][b_col_hi]) = unpack_coop_b_hi(rg);
+        *reinterpret_cast<uint4 *>(&Bs[wave_n * 2 + 1][wave_m][a_lane][b_col_lo]) = unpack_coop_b_lo(ru);
+        *reinterpret_cast<uint4 *>(&Bs[wave_n * 2 + 1][wave_m][a_lane][b_col_hi]) = unpack_coop_b_hi(ru);
+    };
+
+    {
+        const uint4 x0 = (r0 >= 0) ? *reinterpret_cast<const uint4 *>(ap0) : uint4{0u, 0u, 0u, 0u};
+        const CoopRaw rg0 = load_coop_b(bg_tiles[0], a_lane, half_wave);
+        const CoopRaw ru0 = load_coop_b(bu_tiles[0], a_lane, half_wave);
+        *reinterpret_cast<uint4 *>(&As[tok_g][a_col0]) = x0;
+        store_b(rg0, ru0);
+    }
+    lds_sync();
+
+    const int ra0 = wave_n * 16 + a_lane;
+    const int ra1 = (2 + wave_n) * 16 + a_lane;
+    InklingAccumulator ag[2][2]{};
+    InklingAccumulator au[2][2]{};
+
+    auto compute_kk = [&](int kk) {
+        const auto a0 = inkling_load_frag_swz32(As, ra0, kk);
+        const auto a1 = inkling_load_frag_swz32(As, ra1, kk);
+        const auto bg0 = inkling_load_frag_swz32(Bs[0][wave_m], a_lane, kk);
+        const auto bu0 = inkling_load_frag_swz32(Bs[1][wave_m], a_lane, kk);
+        sched_barrier0();
+        ag[0][0] = inkling_wmma_mma(a0, bg0, ag[0][0]);
+        ag[0][1] = inkling_wmma_mma(a1, bg0, ag[0][1]);
+        sched_barrier0();
+        const auto bg1 = inkling_load_frag_swz32(Bs[2][wave_m], a_lane, kk);
+        sched_barrier0();
+        au[0][0] = inkling_wmma_mma(a0, bu0, au[0][0]);
+        au[0][1] = inkling_wmma_mma(a1, bu0, au[0][1]);
+        sched_barrier0();
+        const auto bu1 = inkling_load_frag_swz32(Bs[3][wave_m], a_lane, kk);
+        sched_barrier0();
+        ag[1][0] = inkling_wmma_mma(a0, bg1, ag[1][0]);
+        ag[1][1] = inkling_wmma_mma(a1, bg1, ag[1][1]);
+        sched_barrier0();
+        au[1][0] = inkling_wmma_mma(a0, bu1, au[1][0]);
+        au[1][1] = inkling_wmma_mma(a1, bu1, au[1][1]);
+        sched_barrier0();
+    };
+
+    #pragma nounroll
+    for (int kb = 0; ; ++kb) {
+        const bool has_next = (kb + 1 < k_blocks);
+        uint4 xn{};
+        CoopRaw rgn{}, run{};
+        if (has_next) {
+            xn = (r0 >= 0) ? *reinterpret_cast<const uint4 *>(ap0 + size_t(kb + 1) * 32) : uint4{0u, 0u, 0u, 0u};
+            rgn = load_coop_b(bg_tiles[kb + 1], a_lane, half_wave);
+            run = load_coop_b(bu_tiles[kb + 1], a_lane, half_wave);
+        }
+        compute_kk(0);
+        compute_kk(16);
+        if (!has_next) break;
+        lds_sync();
+        *reinterpret_cast<uint4 *>(&As[tok_g][a_col0]) = xn;
+        store_b(rgn, run);
+        lds_sync();
+    }
+
+    lds_sync();
+    int * s_jobs = reinterpret_cast<int *>(&As[0][0]);
+    if (threadIdx.x < 64) {
+        s_jobs[threadIdx.x] = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+    }
+    lds_sync();
+
+    const float es = (std::is_same_v<TileQuant, NVFP4Tile16> && exp_scale) ? exp_scale[tile_expert] : 1.0f;
+    const int row_base = blockIdx.x * 128 + wave_m * 32 + a_lane;
+    #pragma unroll
+    for (int in = 0; in < 2; ++in) {
+        const int c_base = (in * 2 + wave_n) * 16;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tok = c_base + 2 * i + half_wave;
+            const int j = (tok < tile_count) ? s_jobs[tok] : -1;
+            if (j >= 0) {
+                #pragma unroll
+                for (int bm = 0; bm < 2; ++bm) {
+                    const int row = row_base + bm * 16;
+                    if constexpr (std::is_same_v<TileQuant, NVFP4Tile16>) {
+                        hidden_f16[size_t(j) * intermediate + row] =
+                            static_cast<_Float16>(fast_situ(ag[bm][in][i] * es, au[bm][in][i] * es));
+                    } else {
+                        hidden_f16[size_t(j) * intermediate + row] =
+                            static_cast<_Float16>(fast_situ(ag[bm][in][i], au[bm][in][i]));
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<class TileQuant>
+__global__ __launch_bounds__(256, 4) void expert_wmma_repacked_f16_down_m256_n64(
+        const TileQuant * __restrict__ bank, const _Float16 * __restrict__ hidden_f16, int tokens,
+        const int * __restrict__ expert_jobs, const ExpertTile * __restrict__ tiles,
+        _Float16 * __restrict__ output_f16, const float * __restrict__ exp_scale = nullptr) {
+    constexpr int cols = intermediate;
+    constexpr int rows = width;
+    constexpr int k_blocks = cols / 32;
+    constexpr int m_tiles_total = width / 16;
+    static_assert(width % 256 == 0);
+
+    const ExpertTile tile = tiles[blockIdx.y];
+    const int tile_expert = readfirst_i(tile.expert);
+    if (tile_expert < 0) return;
+    const int tile_count = readfirst_i(tile.count);
+    const int tile_first = readfirst_i(tile.first_job);
+
+    const int wave_id = threadIdx.x >> 5;
+    const int wave_m = wave_id >> 1;
+    const int wave_n = wave_id & 1;
+    const int lane = threadIdx.x & 31;
+    const int a_lane = lane & 15;
+    const int half_wave = lane >> 4;
+    const int c8 = threadIdx.x & 3;
+    const int tok_g = threadIdx.x >> 2;
+
+    alignas(16) __shared__ _Float16 Bs[4][4][16][32];
+    alignas(16) __shared__ _Float16 As[64][32];
+
+    int * s_idx = reinterpret_cast<int *>(&As[0][0]);
+    if (threadIdx.x < 64) {
+        s_idx[threadIdx.x] = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+    }
+    lds_sync();
+    const int r0 = (tok_g < tile_count) ? s_idx[tok_g] : -1;
+    const _Float16 * const ap0 = hidden_f16 + size_t(r0 >= 0 ? r0 : 0) * cols + c8 * 8;
+    lds_sync();
+
+    const int a_col0 = (c8 ^ ((tok_g >> 1) & 3)) * 8;
+    const int mt0 = blockIdx.x * 16 + wave_m * 4 + wave_n * 2;
+    const TileQuant * const bt0 = bank + (size_t(tile_expert) * m_tiles_total + readfirst_i(mt0)) * k_blocks;
+    const TileQuant * const bt1 = bt0 + k_blocks;
+    using CoopRaw = typename TileCoopRawSelector<TileQuant>::type;
+    const int b_swz = (a_lane >> 1) & 3;
+    const int b_col_lo = (coop_b_c8_lo(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    const int b_col_hi = (coop_b_c8_hi(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    auto store_b = [&](const CoopRaw & r0b, const CoopRaw & r1b) {
+        *reinterpret_cast<uint4 *>(&Bs[wave_n * 2 + 0][wave_m][a_lane][b_col_lo]) = unpack_coop_b_lo(r0b);
+        *reinterpret_cast<uint4 *>(&Bs[wave_n * 2 + 0][wave_m][a_lane][b_col_hi]) = unpack_coop_b_hi(r0b);
+        *reinterpret_cast<uint4 *>(&Bs[wave_n * 2 + 1][wave_m][a_lane][b_col_lo]) = unpack_coop_b_lo(r1b);
+        *reinterpret_cast<uint4 *>(&Bs[wave_n * 2 + 1][wave_m][a_lane][b_col_hi]) = unpack_coop_b_hi(r1b);
+    };
+
+    {
+        const uint4 x0 = (r0 >= 0) ? *reinterpret_cast<const uint4 *>(ap0) : uint4{0u, 0u, 0u, 0u};
+        const CoopRaw rb0 = load_coop_b(bt0[0], a_lane, half_wave);
+        const CoopRaw rb1 = load_coop_b(bt1[0], a_lane, half_wave);
+        *reinterpret_cast<uint4 *>(&As[tok_g][a_col0]) = x0;
+        store_b(rb0, rb1);
+    }
+    lds_sync();
+
+    const int ra0 = wave_n * 16 + a_lane;
+    const int ra1 = (2 + wave_n) * 16 + a_lane;
+    InklingAccumulator acc[4][2]{};
+
+    auto compute_kk = [&](int kk) {
+        const auto a0 = inkling_load_frag_swz32(As, ra0, kk);
+        const auto a1 = inkling_load_frag_swz32(As, ra1, kk);
+        const auto b0 = inkling_load_frag_swz32(Bs[0][wave_m], a_lane, kk);
+        const auto b1 = inkling_load_frag_swz32(Bs[1][wave_m], a_lane, kk);
+        sched_barrier0();
+        acc[0][0] = inkling_wmma_mma(a0, b0, acc[0][0]);
+        acc[0][1] = inkling_wmma_mma(a1, b0, acc[0][1]);
+        sched_barrier0();
+        const auto b2 = inkling_load_frag_swz32(Bs[2][wave_m], a_lane, kk);
+        sched_barrier0();
+        acc[1][0] = inkling_wmma_mma(a0, b1, acc[1][0]);
+        acc[1][1] = inkling_wmma_mma(a1, b1, acc[1][1]);
+        sched_barrier0();
+        const auto b3 = inkling_load_frag_swz32(Bs[3][wave_m], a_lane, kk);
+        sched_barrier0();
+        acc[2][0] = inkling_wmma_mma(a0, b2, acc[2][0]);
+        acc[2][1] = inkling_wmma_mma(a1, b2, acc[2][1]);
+        sched_barrier0();
+        acc[3][0] = inkling_wmma_mma(a0, b3, acc[3][0]);
+        acc[3][1] = inkling_wmma_mma(a1, b3, acc[3][1]);
+        sched_barrier0();
+    };
+
+    #pragma nounroll
+    for (int kb = 0; ; ++kb) {
+        const bool has_next = (kb + 1 < k_blocks);
+        uint4 xn{};
+        CoopRaw rb0{}, rb1{};
+        if (has_next) {
+            xn = (r0 >= 0) ? *reinterpret_cast<const uint4 *>(ap0 + size_t(kb + 1) * 32) : uint4{0u, 0u, 0u, 0u};
+            rb0 = load_coop_b(bt0[kb + 1], a_lane, half_wave);
+            rb1 = load_coop_b(bt1[kb + 1], a_lane, half_wave);
+        }
+        compute_kk(0);
+        compute_kk(16);
+        if (!has_next) break;
+        lds_sync();
+        *reinterpret_cast<uint4 *>(&As[tok_g][a_col0]) = xn;
+        store_b(rb0, rb1);
+        lds_sync();
+    }
+
+    lds_sync();
+    int * s_jobs = reinterpret_cast<int *>(&As[0][0]);
+    if (threadIdx.x < 64) {
+        s_jobs[threadIdx.x] = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+    }
+    lds_sync();
+
+    const float es = (std::is_same_v<TileQuant, NVFP4Tile16> && exp_scale) ? exp_scale[tile_expert] : 1.0f;
+    const int row_base = blockIdx.x * 256 + wave_m * 64 + a_lane;
+    #pragma unroll
+    for (int in = 0; in < 2; ++in) {
+        const int c_base = (in * 2 + wave_n) * 16;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tok = c_base + 2 * i + half_wave;
+            const int j = (tok < tile_count) ? s_jobs[tok] : -1;
+            if (j >= 0) {
+                #pragma unroll
+                for (int bm = 0; bm < 4; ++bm) {
+                    const int row = row_base + bm * 16;
+                    if constexpr (std::is_same_v<TileQuant, NVFP4Tile16>) {
+                        output_f16[size_t(j) * rows + row] = static_cast<_Float16>(acc[bm][in][i] * es);
+                    } else {
+                        output_f16[size_t(j) * rows + row] = static_cast<_Float16>(acc[bm][in][i]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<class TileQuant, bool OpselF16 = false>
+__global__ __launch_bounds__(256, OpselF16 ? 6 : 4) void expert_wmma_repacked_f16_gate_dyn192(
+        const TileQuant * __restrict__ bank, const _Float16 * __restrict__ input_f16, int tokens,
+        const int * __restrict__ expert_jobs, const ExpertTile * __restrict__ tiles,
+        uint32_t * __restrict__ dyn_meta,
+        _Float16 * __restrict__ hidden_f16, const float * __restrict__ exp_scale = nullptr) {
+    constexpr int N_TILE = 192;
+    constexpr int cols = width;
+    constexpr int matrix_rows = 2 * intermediate;
+    constexpr int k_blocks = cols / 32;
+    constexpr int m_tiles_total = matrix_rows / 16;
+    constexpr int BM = 2;
+    constexpr int NN = 3;
+    constexpr int up_tile_offset = (intermediate / 16) * k_blocks;
+    constexpr int m_blocks = intermediate / 64; // 18
+
+    const int total_tiles = readfirst_i(int(dyn_meta[0]));
+    const int total_work = readfirst_i(total_tiles * m_blocks);
+    if (total_work <= 0) return;
+
+    alignas(16) __shared__ _Float16 Bs[4][2][16][32];
+    alignas(16) __shared__ _Float16 As[N_TILE][32];
+    __shared__ int s_work_id;
+
+    using CoopRaw = typename TileCoopRawSelector<TileQuant>::type;
+
+    while (true) {
+        if (threadIdx.x == 0) {
+            s_work_id = int(__hip_atomic_fetch_add(&dyn_meta[2], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+        }
+        lds_sync();
+        const int wid = readfirst_i(s_work_id);
+        if (wid >= total_work) break;
+        const int by = readfirst_i(wid / m_blocks);
+        const int bx = readfirst_i(wid - by * m_blocks);
+
+        const int wave_id = readfirst_i(threadIdx.x >> 5);
+        const int wave_m = readfirst_i(wave_id >> 2);
+        const int wave_n = readfirst_i(wave_id & 3);
+        const int lane = threadIdx.x & 31;
+        const int a_lane = lane & 15;
+        const int half_wave = lane >> 4;
+        const int c8 = threadIdx.x & 3;
+        const int tok_g = threadIdx.x >> 2;
+        const int a_col0 = (c8 ^ ((tok_g >> 1) & 3)) * 8;
+        const int a_col1 = (c8 ^ (((64 + tok_g) >> 1) & 3)) * 8;
+        const int a_col2 = (c8 ^ (((128 + tok_g) >> 1) & 3)) * 8;
+        const int b_swz = (a_lane >> 1) & 3;
+        const int b_col_lo = (coop_b_c8_lo(CoopRaw{}, half_wave) ^ b_swz) * 8;
+        const int b_col_hi = (coop_b_c8_hi(CoopRaw{}, half_wave) ^ b_swz) * 8;
+        const int row_a0 = wave_n * 16 + a_lane;
+        const int row_a1 = (4 + wave_n) * 16 + a_lane;
+        const int row_a2 = (8 + wave_n) * 16 + a_lane;
+        const int coop_bm = readfirst_i(wave_n >> 1);
+        const int coop_is_up = readfirst_i(wave_n & 1);
+
+        const ExpertTile tile = tiles[by];
+        const int tile_expert = readfirst_i(tile.expert);
+        if (tile_expert < 0) continue;
+        const int tile_count = readfirst_i(tile.count);
+        const int tile_first = readfirst_i(tile.first_job);
+
+        int * s_idx = reinterpret_cast<int *>(&As[0][0]);
+        if (threadIdx.x < N_TILE) {
+            const int job = (threadIdx.x < tile_count)
+                ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+            s_idx[threadIdx.x] = (job >= 0) ? (job / routes) : -1;
+        }
+        lds_sync();
+
+        const int raw_r0 = (tok_g < tile_count) ? s_idx[tok_g] : -1;
+        const int raw_r1 = (64 + tok_g < tile_count) ? s_idx[64 + tok_g] : -1;
+        const int raw_r2 = (128 + tok_g < tile_count) ? s_idx[128 + tok_g] : -1;
+        const _Float16 * const a_ptr0 = input_f16 + size_t(raw_r0 >= 0 ? raw_r0 : 0) * cols + c8 * 8;
+        const _Float16 * const a_ptr1 = input_f16 + size_t(raw_r1 >= 0 ? raw_r1 : 0) * cols + c8 * 8;
+        const _Float16 * const a_ptr2 = input_f16 + size_t(raw_r2 >= 0 ? raw_r2 : 0) * cols + c8 * 8;
+        const bool valid_r0 = (raw_r0 >= 0);
+        const bool valid_r1 = (raw_r1 >= 0);
+        const bool valid_r2 = (raw_r2 >= 0);
+        const bool has_half1 = (tile_count > 64);
+        const bool has_half2 = (tile_count > 128);
+        lds_sync();
+
+        auto load_a = [&](int kb, uint4 & x0, uint4 & x1, uint4 & x2) {
+            const size_t k_off = size_t(kb) * 32;
+            x0 = valid_r0 ? *reinterpret_cast<const uint4 *>(a_ptr0 + k_off) : uint4{0u, 0u, 0u, 0u};
+            if (has_half1) x1 = valid_r1 ? *reinterpret_cast<const uint4 *>(a_ptr1 + k_off) : uint4{0u, 0u, 0u, 0u};
+            if (has_half2) x2 = valid_r2 ? *reinterpret_cast<const uint4 *>(a_ptr2 + k_off) : uint4{0u, 0u, 0u, 0u};
+        };
+        auto store_a = [&](const uint4 & x0, const uint4 & x1, const uint4 & x2) {
+            *reinterpret_cast<uint4 *>(&As[tok_g][a_col0]) = x0;
+            if (has_half1) *reinterpret_cast<uint4 *>(&As[64 + tok_g][a_col1]) = x1;
+            if (has_half2) *reinterpret_cast<uint4 *>(&As[128 + tok_g][a_col2]) = x2;
+        };
+        const int coop_mt = bx * 4 + wave_m * 2 + coop_bm;
+        const TileQuant * const b_tiles = bank
+            + (size_t(tile_expert) * m_tiles_total + readfirst_i(coop_mt)) * k_blocks
+            + (readfirst_i(coop_is_up) ? up_tile_offset : 0);
+        auto store_b = [&](const uint4 & b_lo, const uint4 & b_hi) {
+            *reinterpret_cast<uint4 *>(&Bs[wave_n][wave_m][a_lane][b_col_lo]) = b_lo;
+            *reinterpret_cast<uint4 *>(&Bs[wave_n][wave_m][a_lane][b_col_hi]) = b_hi;
+        };
+        {
+            uint4 x0{}, x1{}, x2{};
+            load_a(0, x0, x1, x2);
+            const CoopRaw raw0 = load_coop_b(b_tiles[0], a_lane, half_wave);
+            store_a(x0, x1, x2);
+            store_b(unpack_coop_b_lo(raw0), unpack_coop_b_hi(raw0));
+        }
+        lds_sync();
+
+        const bool do_n0 = (wave_n * 16 < tile_count);
+        const bool do_n1 = ((4 + wave_n) * 16 < tile_count);
+        const bool do_n2 = ((8 + wave_n) * 16 < tile_count);
+        using Half16 = _Float16 __attribute__((ext_vector_type(16)));
+        Half16 acc_pk[OpselF16 ? BM : 1][OpselF16 ? NN : 1]{};
+        InklingAccumulator acc_g[OpselF16 ? 1 : BM][OpselF16 ? 1 : NN]{};
+        InklingAccumulator acc_u[OpselF16 ? 1 : BM][OpselF16 ? 1 : NN]{};
+
+        auto compute_kk = [&](int kk, auto has_n1_tag, auto has_n2_tag) {
+            constexpr bool HasN1 = decltype(has_n1_tag)::value;
+            constexpr bool HasN2 = decltype(has_n2_tag)::value;
+            const auto a0 = inkling_load_frag_swz32(As, row_a0, kk);
+            InklingHalfFragment a1{}, a2{};
+            if constexpr (HasN1) a1 = inkling_load_frag_swz32(As, row_a1, kk);
+            if constexpr (HasN2) a2 = inkling_load_frag_swz32(As, row_a2, kk);
+            const auto bg0 = inkling_load_frag_swz32(Bs[0][wave_m], a_lane, kk);
+            const auto bu0 = inkling_load_frag_swz32(Bs[1][wave_m], a_lane, kk);
+            sched_barrier0();
+            if constexpr (OpselF16) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                acc_pk[0][0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a0, bg0, acc_pk[0][0], false);
+                if constexpr (HasN1) acc_pk[0][1] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a1, bg0, acc_pk[0][1], false);
+                if constexpr (HasN2) acc_pk[0][2] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a2, bg0, acc_pk[0][2], false);
+                sched_barrier0();
+                const auto bg1 = inkling_load_frag_swz32(Bs[2][wave_m], a_lane, kk);
+                sched_barrier0();
+                acc_pk[1][0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a0, bg1, acc_pk[1][0], false);
+                if constexpr (HasN1) acc_pk[1][1] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a1, bg1, acc_pk[1][1], false);
+                if constexpr (HasN2) acc_pk[1][2] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a2, bg1, acc_pk[1][2], false);
+                sched_barrier0();
+                const auto bu1 = inkling_load_frag_swz32(Bs[3][wave_m], a_lane, kk);
+                sched_barrier0();
+                acc_pk[0][0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a0, bu0, acc_pk[0][0], true);
+                if constexpr (HasN1) acc_pk[0][1] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a1, bu0, acc_pk[0][1], true);
+                if constexpr (HasN2) acc_pk[0][2] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a2, bu0, acc_pk[0][2], true);
+                sched_barrier0();
+                acc_pk[1][0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a0, bu1, acc_pk[1][0], true);
+                if constexpr (HasN1) acc_pk[1][1] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a1, bu1, acc_pk[1][1], true);
+                if constexpr (HasN2) acc_pk[1][2] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a2, bu1, acc_pk[1][2], true);
+                sched_barrier0();
+#endif
+            } else {
+                acc_g[0][0] = inkling_wmma_mma(a0, bg0, acc_g[0][0]);
+                if constexpr (HasN1) acc_g[0][1] = inkling_wmma_mma(a1, bg0, acc_g[0][1]);
+                if constexpr (HasN2) acc_g[0][2] = inkling_wmma_mma(a2, bg0, acc_g[0][2]);
+                sched_barrier0();
+                const auto bg1 = inkling_load_frag_swz32(Bs[2][wave_m], a_lane, kk);
+                sched_barrier0();
+                acc_u[0][0] = inkling_wmma_mma(a0, bu0, acc_u[0][0]);
+                if constexpr (HasN1) acc_u[0][1] = inkling_wmma_mma(a1, bu0, acc_u[0][1]);
+                if constexpr (HasN2) acc_u[0][2] = inkling_wmma_mma(a2, bu0, acc_u[0][2]);
+                sched_barrier0();
+                const auto bu1 = inkling_load_frag_swz32(Bs[3][wave_m], a_lane, kk);
+                sched_barrier0();
+                acc_g[1][0] = inkling_wmma_mma(a0, bg1, acc_g[1][0]);
+                if constexpr (HasN1) acc_g[1][1] = inkling_wmma_mma(a1, bg1, acc_g[1][1]);
+                if constexpr (HasN2) acc_g[1][2] = inkling_wmma_mma(a2, bg1, acc_g[1][2]);
+                sched_barrier0();
+                acc_u[1][0] = inkling_wmma_mma(a0, bu1, acc_u[1][0]);
+                if constexpr (HasN1) acc_u[1][1] = inkling_wmma_mma(a1, bu1, acc_u[1][1]);
+                if constexpr (HasN2) acc_u[1][2] = inkling_wmma_mma(a2, bu1, acc_u[1][2]);
+                sched_barrier0();
+            }
+        };
+
+        #pragma nounroll
+        for (int kb = 0; ; ++kb) {
+            const bool has_next = (kb + 1 < k_blocks);
+            uint4 x_nxt0{}, x_nxt1{}, x_nxt2{};
+            CoopRaw raw_nxt{};
+            if (has_next) {
+                load_a(kb + 1, x_nxt0, x_nxt1, x_nxt2);
+                raw_nxt = load_coop_b(b_tiles[kb + 1], a_lane, half_wave);
+            }
+            if (do_n2) {
+                compute_kk(0, std::true_type{}, std::true_type{});
+                compute_kk(16, std::true_type{}, std::true_type{});
+            } else if (do_n1) {
+                compute_kk(0, std::true_type{}, std::false_type{});
+                compute_kk(16, std::true_type{}, std::false_type{});
+            } else if (do_n0) {
+                compute_kk(0, std::false_type{}, std::false_type{});
+                compute_kk(16, std::false_type{}, std::false_type{});
+            }
+            if (!has_next) break;
+            const uint4 b_lo = unpack_coop_b_lo(raw_nxt);
+            const uint4 b_hi = unpack_coop_b_hi(raw_nxt);
+            lds_sync();
+            store_a(x_nxt0, x_nxt1, x_nxt2);
+            store_b(b_lo, b_hi);
+            lds_sync();
+        }
+
+        lds_sync();
+        int * s_jobs = reinterpret_cast<int *>(&As[0][0]);
+        if (threadIdx.x < N_TILE) {
+            s_jobs[threadIdx.x] = (threadIdx.x < tile_count)
+                ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+        }
+        lds_sync();
+
+        const float es = (std::is_same_v<TileQuant, NVFP4Tile16> && exp_scale) ? exp_scale[tile_expert] : 1.0f;
+        const int row_base = bx * 64 + wave_m * 32 + a_lane;
+        #pragma unroll
+        for (int in = 0; in < NN; ++in) {
+            if ((in == 0 && do_n0) || (in == 1 && do_n1) || (in == 2 && do_n2)) {
+                const int c_base = (in * 4 + wave_n) * 16;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int tok = c_base + 2 * i + half_wave;
+                    const int j = (tok < tile_count) ? s_jobs[tok] : -1;
+                    if (j >= 0) {
+                        #pragma unroll
+                        for (int bm = 0; bm < BM; ++bm) {
+                            const int row = row_base + bm * 16;
+                            const float gv = OpselF16 ? float(acc_pk[bm][in][2 * i]) : acc_g[bm][in][i];
+                            const float uv = OpselF16 ? float(acc_pk[bm][in][2 * i + 1]) : acc_u[bm][in][i];
+                            if constexpr (std::is_same_v<TileQuant, NVFP4Tile16>) {
+                                hidden_f16[size_t(j) * intermediate + row] = static_cast<_Float16>(fast_situ(gv * es, uv * es));
+                            } else {
+                                hidden_f16[size_t(j) * intermediate + row] = static_cast<_Float16>(fast_situ(gv, uv));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        lds_sync();
+    }
+}
+
+template<class TileQuant, bool OpselF16 = false>
+__global__ __launch_bounds__(256, OpselF16 ? 6 : 4) void expert_wmma_repacked_f16_down_dyn192(
+        const TileQuant * __restrict__ bank, const _Float16 * __restrict__ hidden_f16, int tokens,
+        const int * __restrict__ expert_jobs, const ExpertTile * __restrict__ tiles,
+        uint32_t * __restrict__ dyn_meta,
+        _Float16 * __restrict__ output_f16, const float * __restrict__ exp_scale = nullptr) {
+    constexpr int N_TILE = 192;
+    constexpr int cols = intermediate;
+    constexpr int rows = width;
+    constexpr int k_blocks = cols / 32;
+    constexpr int m_tiles_total = rows / 16;
+    constexpr int BM = 4;
+    constexpr int NN = 3;
+    constexpr int m_blocks = rows / 128; // 18
+
+    const int total_tiles = readfirst_i(int(dyn_meta[0]));
+    const int total_work = readfirst_i(total_tiles * m_blocks);
+    if (total_work <= 0) return;
+
+    alignas(16) __shared__ _Float16 Bs[4][2][16][32];
+    alignas(16) __shared__ _Float16 As[N_TILE][32];
+    __shared__ int s_work_id;
+
+    using CoopRaw = typename TileCoopRawSelector<TileQuant>::type;
+
+    while (true) {
+        if (threadIdx.x == 0) {
+            s_work_id = int(__hip_atomic_fetch_add(&dyn_meta[3], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+        }
+        lds_sync();
+        const int wid = readfirst_i(s_work_id);
+        if (wid >= total_work) break;
+        const int by = readfirst_i(wid / m_blocks);
+        const int bx = readfirst_i(wid - by * m_blocks);
+
+        const int wave_id = readfirst_i(threadIdx.x >> 5);
+        const int wave_m = readfirst_i(wave_id >> 2);
+        const int wave_n = readfirst_i(wave_id & 3);
+        const int lane = threadIdx.x & 31;
+        const int a_lane = lane & 15;
+        const int half_wave = lane >> 4;
+        const int c8 = threadIdx.x & 3;
+        const int tok_g = threadIdx.x >> 2;
+        const int a_col0 = (c8 ^ ((tok_g >> 1) & 3)) * 8;
+        const int a_col1 = (c8 ^ (((64 + tok_g) >> 1) & 3)) * 8;
+        const int a_col2 = (c8 ^ (((128 + tok_g) >> 1) & 3)) * 8;
+        const int b_swz = (a_lane >> 1) & 3;
+        const int b_col_lo = (coop_b_c8_lo(CoopRaw{}, half_wave) ^ b_swz) * 8;
+        const int b_col_hi = (coop_b_c8_hi(CoopRaw{}, half_wave) ^ b_swz) * 8;
+        const int row_a0 = wave_n * 16 + a_lane;
+        const int row_a1 = (4 + wave_n) * 16 + a_lane;
+        const int row_a2 = (8 + wave_n) * 16 + a_lane;
+
+        const ExpertTile tile = tiles[by];
+        const int tile_expert = readfirst_i(tile.expert);
+        if (tile_expert < 0) continue;
+        const int tile_count = readfirst_i(tile.count);
+        const int tile_first = readfirst_i(tile.first_job);
+
+        int * s_idx = reinterpret_cast<int *>(&As[0][0]);
+        if (threadIdx.x < N_TILE) {
+            s_idx[threadIdx.x] = (threadIdx.x < tile_count)
+                ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+        }
+        lds_sync();
+
+        const int raw_r0 = (tok_g < tile_count) ? s_idx[tok_g] : -1;
+        const int raw_r1 = (64 + tok_g < tile_count) ? s_idx[64 + tok_g] : -1;
+        const int raw_r2 = (128 + tok_g < tile_count) ? s_idx[128 + tok_g] : -1;
+        const _Float16 * const a_ptr0 = hidden_f16 + size_t(raw_r0 >= 0 ? raw_r0 : 0) * cols + c8 * 8;
+        const _Float16 * const a_ptr1 = hidden_f16 + size_t(raw_r1 >= 0 ? raw_r1 : 0) * cols + c8 * 8;
+        const _Float16 * const a_ptr2 = hidden_f16 + size_t(raw_r2 >= 0 ? raw_r2 : 0) * cols + c8 * 8;
+        const bool valid_r0 = (raw_r0 >= 0);
+        const bool valid_r1 = (raw_r1 >= 0);
+        const bool valid_r2 = (raw_r2 >= 0);
+        const bool has_half1 = (tile_count > 64);
+        const bool has_half2 = (tile_count > 128);
+        lds_sync();
+
+        auto load_a = [&](int kb, uint4 & x0, uint4 & x1, uint4 & x2) {
+            const size_t k_off = size_t(kb) * 32;
+            x0 = valid_r0 ? *reinterpret_cast<const uint4 *>(a_ptr0 + k_off) : uint4{0u, 0u, 0u, 0u};
+            if (has_half1) x1 = valid_r1 ? *reinterpret_cast<const uint4 *>(a_ptr1 + k_off) : uint4{0u, 0u, 0u, 0u};
+            if (has_half2) x2 = valid_r2 ? *reinterpret_cast<const uint4 *>(a_ptr2 + k_off) : uint4{0u, 0u, 0u, 0u};
+        };
+        auto store_a = [&](const uint4 & x0, const uint4 & x1, const uint4 & x2) {
+            *reinterpret_cast<uint4 *>(&As[tok_g][a_col0]) = x0;
+            if (has_half1) *reinterpret_cast<uint4 *>(&As[64 + tok_g][a_col1]) = x1;
+            if (has_half2) *reinterpret_cast<uint4 *>(&As[128 + tok_g][a_col2]) = x2;
+        };
+        const int coop_mt = bx * 8 + wave_id;
+        const TileQuant * const b_tiles = bank + (size_t(tile_expert) * m_tiles_total + readfirst_i(coop_mt)) * k_blocks;
+        auto store_b = [&](const uint4 & b_lo, const uint4 & b_hi) {
+            *reinterpret_cast<uint4 *>(&Bs[wave_n][wave_m][a_lane][b_col_lo]) = b_lo;
+            *reinterpret_cast<uint4 *>(&Bs[wave_n][wave_m][a_lane][b_col_hi]) = b_hi;
+        };
+        {
+            uint4 x0{}, x1{}, x2{};
+            load_a(0, x0, x1, x2);
+            const CoopRaw raw0 = load_coop_b(b_tiles[0], a_lane, half_wave);
+            store_a(x0, x1, x2);
+            store_b(unpack_coop_b_lo(raw0), unpack_coop_b_hi(raw0));
+        }
+        lds_sync();
+
+        const bool do_n0 = (wave_n * 16 < tile_count);
+        const bool do_n1 = ((4 + wave_n) * 16 < tile_count);
+        const bool do_n2 = ((8 + wave_n) * 16 < tile_count);
+        using Half16 = _Float16 __attribute__((ext_vector_type(16)));
+        Half16 acc_pk[OpselF16 ? 2 : 1][OpselF16 ? NN : 1]{};
+        InklingAccumulator acc[OpselF16 ? 1 : BM][OpselF16 ? 1 : NN]{};
+
+        auto compute_kk = [&](int kk, auto has_n1_tag, auto has_n2_tag) {
+            constexpr bool HasN1 = decltype(has_n1_tag)::value;
+            constexpr bool HasN2 = decltype(has_n2_tag)::value;
+            const auto a0 = inkling_load_frag_swz32(As, row_a0, kk);
+            InklingHalfFragment a1{}, a2{};
+            if constexpr (HasN1) a1 = inkling_load_frag_swz32(As, row_a1, kk);
+            if constexpr (HasN2) a2 = inkling_load_frag_swz32(As, row_a2, kk);
+            const auto b0 = inkling_load_frag_swz32(Bs[0][wave_m], a_lane, kk);
+            const auto b1 = inkling_load_frag_swz32(Bs[1][wave_m], a_lane, kk);
+            sched_barrier0();
+            if constexpr (OpselF16) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                acc_pk[0][0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a0, b0, acc_pk[0][0], false);
+                if constexpr (HasN1) acc_pk[0][1] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a1, b0, acc_pk[0][1], false);
+                if constexpr (HasN2) acc_pk[0][2] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a2, b0, acc_pk[0][2], false);
+                sched_barrier0();
+                const auto b2 = inkling_load_frag_swz32(Bs[2][wave_m], a_lane, kk);
+                sched_barrier0();
+                acc_pk[1][0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a0, b2, acc_pk[1][0], false);
+                if constexpr (HasN1) acc_pk[1][1] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a1, b2, acc_pk[1][1], false);
+                if constexpr (HasN2) acc_pk[1][2] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a2, b2, acc_pk[1][2], false);
+                sched_barrier0();
+                const auto b3 = inkling_load_frag_swz32(Bs[3][wave_m], a_lane, kk);
+                sched_barrier0();
+                acc_pk[0][0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a0, b1, acc_pk[0][0], true);
+                if constexpr (HasN1) acc_pk[0][1] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a1, b1, acc_pk[0][1], true);
+                if constexpr (HasN2) acc_pk[0][2] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a2, b1, acc_pk[0][2], true);
+                sched_barrier0();
+                acc_pk[1][0] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a0, b3, acc_pk[1][0], true);
+                if constexpr (HasN1) acc_pk[1][1] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a1, b3, acc_pk[1][1], true);
+                if constexpr (HasN2) acc_pk[1][2] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(a2, b3, acc_pk[1][2], true);
+                sched_barrier0();
+#endif
+            } else {
+                acc[0][0] = inkling_wmma_mma(a0, b0, acc[0][0]);
+                if constexpr (HasN1) acc[0][1] = inkling_wmma_mma(a1, b0, acc[0][1]);
+                if constexpr (HasN2) acc[0][2] = inkling_wmma_mma(a2, b0, acc[0][2]);
+                sched_barrier0();
+                const auto b2 = inkling_load_frag_swz32(Bs[2][wave_m], a_lane, kk);
+                sched_barrier0();
+                acc[1][0] = inkling_wmma_mma(a0, b1, acc[1][0]);
+                if constexpr (HasN1) acc[1][1] = inkling_wmma_mma(a1, b1, acc[1][1]);
+                if constexpr (HasN2) acc[1][2] = inkling_wmma_mma(a2, b1, acc[1][2]);
+                sched_barrier0();
+                const auto b3 = inkling_load_frag_swz32(Bs[3][wave_m], a_lane, kk);
+                sched_barrier0();
+                acc[2][0] = inkling_wmma_mma(a0, b2, acc[2][0]);
+                if constexpr (HasN1) acc[2][1] = inkling_wmma_mma(a1, b2, acc[2][1]);
+                if constexpr (HasN2) acc[2][2] = inkling_wmma_mma(a2, b2, acc[2][2]);
+                sched_barrier0();
+                acc[3][0] = inkling_wmma_mma(a0, b3, acc[3][0]);
+                if constexpr (HasN1) acc[3][1] = inkling_wmma_mma(a1, b3, acc[3][1]);
+                if constexpr (HasN2) acc[3][2] = inkling_wmma_mma(a2, b3, acc[3][2]);
+                sched_barrier0();
+            }
+        };
+
+        #pragma nounroll
+        for (int kb = 0; ; ++kb) {
+            const bool has_next = (kb + 1 < k_blocks);
+            uint4 x_nxt0{}, x_nxt1{}, x_nxt2{};
+            CoopRaw raw_nxt{};
+            if (has_next) {
+                load_a(kb + 1, x_nxt0, x_nxt1, x_nxt2);
+                raw_nxt = load_coop_b(b_tiles[kb + 1], a_lane, half_wave);
+            }
+            if (do_n2) {
+                compute_kk(0, std::true_type{}, std::true_type{});
+                compute_kk(16, std::true_type{}, std::true_type{});
+            } else if (do_n1) {
+                compute_kk(0, std::true_type{}, std::false_type{});
+                compute_kk(16, std::true_type{}, std::false_type{});
+            } else if (do_n0) {
+                compute_kk(0, std::false_type{}, std::false_type{});
+                compute_kk(16, std::false_type{}, std::false_type{});
+            }
+            if (!has_next) break;
+            const uint4 b_lo = unpack_coop_b_lo(raw_nxt);
+            const uint4 b_hi = unpack_coop_b_hi(raw_nxt);
+            lds_sync();
+            store_a(x_nxt0, x_nxt1, x_nxt2);
+            store_b(b_lo, b_hi);
+            lds_sync();
+        }
+
+        lds_sync();
+        int * s_jobs = reinterpret_cast<int *>(&As[0][0]);
+        if (threadIdx.x < N_TILE) {
+            s_jobs[threadIdx.x] = (threadIdx.x < tile_count)
+                ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+        }
+        lds_sync();
+
+        const float es = (std::is_same_v<TileQuant, NVFP4Tile16> && exp_scale) ? exp_scale[tile_expert] : 1.0f;
+        const int row_base = bx * 128 + wave_m * 64 + a_lane;
+        #pragma unroll
+        for (int in = 0; in < NN; ++in) {
+            if ((in == 0 && do_n0) || (in == 1 && do_n1) || (in == 2 && do_n2)) {
+                const int c_base = (in * 4 + wave_n) * 16;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int tok = c_base + 2 * i + half_wave;
+                    const int j = (tok < tile_count) ? s_jobs[tok] : -1;
+                    if (j >= 0) {
+                        #pragma unroll
+                        for (int bm = 0; bm < BM; ++bm) {
+                            const int row = row_base + bm * 16;
+                            const float val = OpselF16
+                                ? float(acc_pk[bm >> 1][in][2 * i + (bm & 1)])
+                                : acc[bm][in][i];
+                            if constexpr (std::is_same_v<TileQuant, NVFP4Tile16>) {
+                                output_f16[size_t(j) * rows + row] = static_cast<_Float16>(val * es);
+                            } else {
+                                output_f16[size_t(j) * rows + row] = static_cast<_Float16>(val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        lds_sync();
+    }
+}
+
+template<class TileQuant>
+__global__ __launch_bounds__(256, 2) void expert_wmma_repacked_f16_gate_m128_coop(
+        const TileQuant * bank, const _Float16 * input_f16, int tokens,
+        const int * expert_jobs, const ExpertTile * tiles, _Float16 * hidden_f16) {
+    constexpr int cols = width;
+    constexpr int matrix_rows = 2 * intermediate;
+    constexpr int k_blocks = cols / 32;
+    constexpr int m_tiles_total = matrix_rows / 16;
+    constexpr int BM = 2;
+    constexpr int NN = 4;
+    constexpr int up_tile_offset = (intermediate / 16) * k_blocks;
+
+    const ExpertTile tile = tiles[blockIdx.y];
+    const int tile_expert = readfirst_i(tile.expert);
+    if (tile_expert < 0) return;
+    const int tile_count = readfirst_i(tile.count);
+    const int tile_first = readfirst_i(tile.first_job);
+    if (tile_count <= 0) return;
+    const int n_steps = readfirst_i((tile_count + 31) >> 5);
+
+    const int wave_id = threadIdx.x >> 5;
+    const int wave_m = wave_id >> 1;
+    const int wave_n = wave_id & 1;
+    const int lane = threadIdx.x & 31;
+    const int a_lane = lane & 15;
+    const int half_wave = lane >> 4;
+    const int c8 = threadIdx.x & 3;
+    const int tok_g = threadIdx.x >> 2;
+
+    alignas(16) __shared__ _Float16 Bs[4][4][16][32];
+    alignas(16) __shared__ _Float16 As[128][32];
+
+    int * s_idx = reinterpret_cast<int *>(&As[0][0]);
+    if (threadIdx.x < 128) {
+        const int job = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+        s_idx[threadIdx.x] = (job >= 0) ? (job / routes) : -1;
+    }
+    lds_sync();
+
+    const int raw_r0 = (tok_g < tile_count) ? s_idx[tok_g] : -1;
+    const int raw_r1 = (64 + tok_g < tile_count) ? s_idx[64 + tok_g] : -1;
+    const int safe_r0 = (raw_r0 >= 0) ? raw_r0 : 0;
+    const int safe_r1 = (raw_r1 >= 0) ? raw_r1 : 0;
+    const _Float16 * const a_ptr0 = input_f16 + size_t(safe_r0) * cols + c8 * 8;
+    const _Float16 * const a_ptr1 = input_f16 + size_t(safe_r1) * cols + c8 * 8;
+    const bool valid_r0 = (raw_r0 >= 0);
+    const bool valid_r1 = (raw_r1 >= 0);
+    const bool has_half1 = (tile_count > 64);
+    lds_sync();
+
+    const int a_col0 = (c8 ^ ((tok_g >> 1) & 3)) * 8;
+    const int a_col1 = (c8 ^ (((64 + tok_g) >> 1) & 3)) * 8;
+    auto load_a = [&](int kb, uint4 & x0, uint4 & x1) {
+        const size_t k_off = size_t(kb) * 32;
+        x0 = valid_r0 ? *reinterpret_cast<const uint4 *>(a_ptr0 + k_off) : uint4{0u, 0u, 0u, 0u};
+        if (has_half1) {
+            x1 = valid_r1 ? *reinterpret_cast<const uint4 *>(a_ptr1 + k_off) : uint4{0u, 0u, 0u, 0u};
+        }
+    };
+    auto store_a = [&](const uint4 & x0, const uint4 & x1) {
+        *reinterpret_cast<uint4 *>(&As[tok_g][a_col0]) = x0;
+        if (has_half1) *reinterpret_cast<uint4 *>(&As[64 + tok_g][a_col1]) = x1;
+    };
+
+    const int coop_mt = blockIdx.x * 8 + wave_m * 2 + wave_n;
+    const TileQuant * const g_tiles = bank + (size_t(tile_expert) * m_tiles_total + readfirst_i(coop_mt)) * k_blocks;
+    const TileQuant * const u_tiles = g_tiles + up_tile_offset;
+    using CoopRaw = typename TileCoopRawSelector<TileQuant>::type;
+    const int b_swz = (a_lane >> 1) & 3;
+    const int b_col_lo = (coop_b_c8_lo(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    const int b_col_hi = (coop_b_c8_hi(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    auto store_b_pair = [&](const uint4 & g_lo, const uint4 & g_hi, const uint4 & u_lo, const uint4 & u_hi) {
+        *reinterpret_cast<uint4 *>(&Bs[wave_m][wave_n * 2 + 0][a_lane][b_col_lo]) = g_lo;
+        *reinterpret_cast<uint4 *>(&Bs[wave_m][wave_n * 2 + 0][a_lane][b_col_hi]) = g_hi;
+        *reinterpret_cast<uint4 *>(&Bs[wave_m][wave_n * 2 + 1][a_lane][b_col_lo]) = u_lo;
+        *reinterpret_cast<uint4 *>(&Bs[wave_m][wave_n * 2 + 1][a_lane][b_col_hi]) = u_hi;
+    };
+
+    {
+        uint4 x0{}, x1{};
+        load_a(0, x0, x1);
+        const CoopRaw rg0 = load_coop_b(g_tiles[0], a_lane, half_wave);
+        const CoopRaw ru0 = load_coop_b(u_tiles[0], a_lane, half_wave);
+        store_a(x0, x1);
+        store_b_pair(unpack_coop_b_lo(rg0), unpack_coop_b_hi(rg0),
+                     unpack_coop_b_lo(ru0), unpack_coop_b_hi(ru0));
+    }
+    lds_sync();
+
+    const int row_a[NN] = {
+        (0 * 2 + wave_n) * 16 + a_lane,
+        (1 * 2 + wave_n) * 16 + a_lane,
+        (2 * 2 + wave_n) * 16 + a_lane,
+        (3 * 2 + wave_n) * 16 + a_lane
+    };
+    InklingAccumulator acc_g[BM][NN]{};
+    InklingAccumulator acc_u[BM][NN]{};
+
+    auto compute_kk = [&](int kk, auto steps_tag) {
+        constexpr int NS = decltype(steps_tag)::value;
+        InklingHalfFragment a[NS];
+        #pragma unroll
+        for (int in = 0; in < NS; ++in) a[in] = inkling_load_frag_swz32(As, row_a[in], kk);
+        const auto bg0 = inkling_load_frag_swz32(Bs[wave_m][0], a_lane, kk);
+        const auto bu0 = inkling_load_frag_swz32(Bs[wave_m][1], a_lane, kk);
+        sched_barrier0();
+        #pragma unroll
+        for (int in = 0; in < NS; ++in) acc_g[0][in] = inkling_wmma_mma(a[in], bg0, acc_g[0][in]);
+        sched_barrier0();
+        const auto bg1 = inkling_load_frag_swz32(Bs[wave_m][2], a_lane, kk);
+        sched_barrier0();
+        #pragma unroll
+        for (int in = 0; in < NS; ++in) acc_u[0][in] = inkling_wmma_mma(a[in], bu0, acc_u[0][in]);
+        sched_barrier0();
+        const auto bu1 = inkling_load_frag_swz32(Bs[wave_m][3], a_lane, kk);
+        sched_barrier0();
+        #pragma unroll
+        for (int in = 0; in < NS; ++in) acc_g[1][in] = inkling_wmma_mma(a[in], bg1, acc_g[1][in]);
+        sched_barrier0();
+        #pragma unroll
+        for (int in = 0; in < NS; ++in) acc_u[1][in] = inkling_wmma_mma(a[in], bu1, acc_u[1][in]);
+        sched_barrier0();
+    };
+
+    auto run_k_loop = [&](auto steps_tag) {
+        #pragma nounroll
+        for (int kb = 0; ; ++kb) {
+            const bool has_next = (kb + 1 < k_blocks);
+            uint4 x_nxt0{}, x_nxt1{};
+            CoopRaw rg_nxt{}, ru_nxt{};
+            if (has_next) {
+                load_a(kb + 1, x_nxt0, x_nxt1);
+                rg_nxt = load_coop_b(g_tiles[kb + 1], a_lane, half_wave);
+                ru_nxt = load_coop_b(u_tiles[kb + 1], a_lane, half_wave);
+            }
+            compute_kk(0, steps_tag);
+            compute_kk(16, steps_tag);
+            if (!has_next) break;
+            const uint4 g_lo = unpack_coop_b_lo(rg_nxt);
+            const uint4 g_hi = unpack_coop_b_hi(rg_nxt);
+            const uint4 u_lo = unpack_coop_b_lo(ru_nxt);
+            const uint4 u_hi = unpack_coop_b_hi(ru_nxt);
+            lds_sync();
+            store_a(x_nxt0, x_nxt1);
+            store_b_pair(g_lo, g_hi, u_lo, u_hi);
+            lds_sync();
+        }
+    };
+
+    if (n_steps == 4) run_k_loop(std::integral_constant<int, 4>{});
+    else if (n_steps == 3) run_k_loop(std::integral_constant<int, 3>{});
+    else if (n_steps == 2) run_k_loop(std::integral_constant<int, 2>{});
+    else run_k_loop(std::integral_constant<int, 1>{});
+
+    lds_sync();
+    int * s_jobs = reinterpret_cast<int *>(&As[0][0]);
+    if (threadIdx.x < 128) {
+        s_jobs[threadIdx.x] = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+    }
+    lds_sync();
+
+    const int row_base = blockIdx.x * 128 + wave_m * 32 + a_lane;
+    for (int in = 0; in < n_steps; ++in) {
+        const int c_base = (in * 2 + wave_n) * 16;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tok = c_base + 2 * i + half_wave;
+            const int j = (tok < tile_count) ? s_jobs[tok] : -1;
+            if (j >= 0) {
+                #pragma unroll
+                for (int bm = 0; bm < BM; ++bm) {
+                    const int row = row_base + bm * 16;
+                    hidden_f16[size_t(j) * intermediate + row] =
+                        static_cast<_Float16>(fast_situ(acc_g[bm][in][i], acc_u[bm][in][i]));
+                }
+            }
+        }
+    }
+}
+
+template<class TileQuant>
+__global__ __launch_bounds__(256, 3) void expert_wmma_repacked_f16_down_w4x2_coop(
+        const TileQuant * bank, const _Float16 * hidden_f16, int tokens,
+        const int * expert_jobs, const ExpertTile * tiles, _Float16 * output_f16) {
+    constexpr int cols = intermediate;
+    constexpr int rows = width;
+    constexpr int k_blocks = cols / 32;
+    constexpr int m_tiles_total = width / 16;
+    constexpr int BM = 2;
+    constexpr int NN = 4;
+
+    const ExpertTile tile = tiles[blockIdx.y];
+    const int tile_expert = readfirst_i(tile.expert);
+    if (tile_expert < 0) return;
+    const int tile_count = readfirst_i(tile.count);
+    const int tile_first = readfirst_i(tile.first_job);
+    if (tile_count <= 0) return;
+    const int n_steps = readfirst_i((tile_count + 31) >> 5);
+
+    const int wave_id = threadIdx.x >> 5;
+    const int wave_m = wave_id >> 1;
+    const int wave_n = wave_id & 1;
+    const int lane = threadIdx.x & 31;
+    const int a_lane = lane & 15;
+    const int half_wave = lane >> 4;
+    const int c8 = threadIdx.x & 3;
+    const int tok_g = threadIdx.x >> 2;
+
+    alignas(16) __shared__ _Float16 Bs[4][2][16][32];
+    alignas(16) __shared__ _Float16 As[128][32];
+
+    int * s_idx = reinterpret_cast<int *>(&As[0][0]);
+    if (threadIdx.x < 128) {
+        s_idx[threadIdx.x] = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+    }
+    lds_sync();
+
+    const int raw_r0 = (tok_g < tile_count) ? s_idx[tok_g] : -1;
+    const int raw_r1 = (64 + tok_g < tile_count) ? s_idx[64 + tok_g] : -1;
+    const int safe_r0 = (raw_r0 >= 0) ? raw_r0 : 0;
+    const int safe_r1 = (raw_r1 >= 0) ? raw_r1 : 0;
+    const _Float16 * const a_ptr0 = hidden_f16 + size_t(safe_r0) * cols + c8 * 8;
+    const _Float16 * const a_ptr1 = hidden_f16 + size_t(safe_r1) * cols + c8 * 8;
+    const bool valid_r0 = (raw_r0 >= 0);
+    const bool valid_r1 = (raw_r1 >= 0);
+    const bool has_half1 = (tile_count > 64);
+    lds_sync();
+
+    const int a_col0 = (c8 ^ ((tok_g >> 1) & 3)) * 8;
+    const int a_col1 = (c8 ^ (((64 + tok_g) >> 1) & 3)) * 8;
+    auto load_a = [&](int kb, uint4 & x0, uint4 & x1) {
+        const size_t k_off = size_t(kb) * 32;
+        x0 = valid_r0 ? *reinterpret_cast<const uint4 *>(a_ptr0 + k_off) : uint4{0u, 0u, 0u, 0u};
+        if (has_half1) {
+            x1 = valid_r1 ? *reinterpret_cast<const uint4 *>(a_ptr1 + k_off) : uint4{0u, 0u, 0u, 0u};
+        }
+    };
+    auto store_a = [&](const uint4 & x0, const uint4 & x1) {
+        *reinterpret_cast<uint4 *>(&As[tok_g][a_col0]) = x0;
+        if (has_half1) *reinterpret_cast<uint4 *>(&As[64 + tok_g][a_col1]) = x1;
+    };
+
+    const int coop_mt = blockIdx.x * 8 + wave_m * 2 + wave_n;
+    const TileQuant * const b_tiles = bank + (size_t(tile_expert) * m_tiles_total + readfirst_i(coop_mt)) * k_blocks;
+    using CoopRaw = typename TileCoopRawSelector<TileQuant>::type;
+    const int b_swz = (a_lane >> 1) & 3;
+    const int b_col_lo = (coop_b_c8_lo(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    const int b_col_hi = (coop_b_c8_hi(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    auto store_b = [&](const uint4 & b_lo, const uint4 & b_hi) {
+        *reinterpret_cast<uint4 *>(&Bs[wave_m][wave_n][a_lane][b_col_lo]) = b_lo;
+        *reinterpret_cast<uint4 *>(&Bs[wave_m][wave_n][a_lane][b_col_hi]) = b_hi;
+    };
+
+    {
+        uint4 x0{}, x1{};
+        load_a(0, x0, x1);
+        const CoopRaw raw0 = load_coop_b(b_tiles[0], a_lane, half_wave);
+        store_a(x0, x1);
+        store_b(unpack_coop_b_lo(raw0), unpack_coop_b_hi(raw0));
+    }
+    lds_sync();
+
+    const int row_a[NN] = {
+        (0 * 2 + wave_n) * 16 + a_lane,
+        (1 * 2 + wave_n) * 16 + a_lane,
+        (2 * 2 + wave_n) * 16 + a_lane,
+        (3 * 2 + wave_n) * 16 + a_lane
+    };
+    InklingAccumulator acc[BM][NN]{};
+
+    auto compute_kk = [&](int kk, auto steps_tag) {
+        constexpr int NS = decltype(steps_tag)::value;
+        InklingHalfFragment a[NS];
+        #pragma unroll
+        for (int in = 0; in < NS; ++in) a[in] = inkling_load_frag_swz32(As, row_a[in], kk);
+        const auto b0 = inkling_load_frag_swz32(Bs[wave_m][0], a_lane, kk);
+        const auto b1 = inkling_load_frag_swz32(Bs[wave_m][1], a_lane, kk);
+        sched_barrier0();
+        #pragma unroll
+        for (int in = 0; in < NS; ++in) acc[0][in] = inkling_wmma_mma(a[in], b0, acc[0][in]);
+        sched_barrier0();
+        #pragma unroll
+        for (int in = 0; in < NS; ++in) acc[1][in] = inkling_wmma_mma(a[in], b1, acc[1][in]);
+        sched_barrier0();
+    };
+
+    auto run_k_loop = [&](auto steps_tag) {
+        #pragma nounroll
+        for (int kb = 0; ; ++kb) {
+            const bool has_next = (kb + 1 < k_blocks);
+            uint4 x_nxt0{}, x_nxt1{};
+            CoopRaw raw_nxt{};
+            if (has_next) {
+                load_a(kb + 1, x_nxt0, x_nxt1);
+                raw_nxt = load_coop_b(b_tiles[kb + 1], a_lane, half_wave);
+            }
+            compute_kk(0, steps_tag);
+            compute_kk(16, steps_tag);
+            if (!has_next) break;
+            const uint4 b_lo = unpack_coop_b_lo(raw_nxt);
+            const uint4 b_hi = unpack_coop_b_hi(raw_nxt);
+            lds_sync();
+            store_a(x_nxt0, x_nxt1);
+            store_b(b_lo, b_hi);
+            lds_sync();
+        }
+    };
+
+    if (n_steps == 4) run_k_loop(std::integral_constant<int, 4>{});
+    else if (n_steps == 3) run_k_loop(std::integral_constant<int, 3>{});
+    else if (n_steps == 2) run_k_loop(std::integral_constant<int, 2>{});
+    else run_k_loop(std::integral_constant<int, 1>{});
+
+    lds_sync();
+    int * s_jobs = reinterpret_cast<int *>(&As[0][0]);
+    if (threadIdx.x < 128) {
+        s_jobs[threadIdx.x] = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+    }
+    lds_sync();
+
+    const int row_base = blockIdx.x * 128 + wave_m * 32 + a_lane;
+    for (int in = 0; in < n_steps; ++in) {
+        const int c_base = (in * 2 + wave_n) * 16;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tok = c_base + 2 * i + half_wave;
+            const int j = (tok < tile_count) ? s_jobs[tok] : -1;
+            if (j >= 0) {
+                #pragma unroll
+                for (int bm = 0; bm < BM; ++bm) {
+                    const int row = row_base + bm * 16;
+                    output_f16[size_t(j) * rows + row] = static_cast<_Float16>(acc[bm][in][i]);
+                }
+            }
+        }
+    }
+}
+
+template<class TileQuant>
+__global__ __launch_bounds__(256, 8) void expert_wmma_repacked_f16_gate_coop96(
+        const TileQuant * bank, const _Float16 * input_f16, int tokens,
+        const int * expert_jobs, const ExpertTile * tiles, _Float16 * hidden_f16) {
+    constexpr int cols = width;
+    constexpr int matrix_rows = 2 * intermediate;
+    constexpr int k_blocks = cols / 32;
+    constexpr int m_tiles_total = matrix_rows / 16;
+    constexpr int up_tile_offset = (intermediate / 16) * k_blocks;
+
+    const ExpertTile tile = tiles[blockIdx.y];
+    const int tile_expert = readfirst_i(tile.expert);
+    if (tile_expert < 0) return;
+    const int tile_count = readfirst_i(tile.count);
+    const int tile_first = readfirst_i(tile.first_job);
+
+    const int wave_id = threadIdx.x >> 5;
+    const int wave_m = wave_id >> 1;
+    const int wave_n = wave_id & 1;
+    const int lane = threadIdx.x & 31;
+    const int a_lane = lane & 15;
+    const int half_wave = lane >> 4;
+    const int c8 = threadIdx.x & 3;
+    const int tok0 = threadIdx.x >> 2;
+
+    alignas(16) __shared__ _Float16 Bs[4][2][16][32];
+    alignas(16) __shared__ _Float16 As[96][32];
+
+    int * s_idx = reinterpret_cast<int *>(&As[0][0]);
+    if (threadIdx.x < 96) {
+        const int job = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+        s_idx[threadIdx.x] = (job >= 0) ? (job / routes) : -1;
+    }
+    lds_sync();
+
+    const int raw_r0 = (tok0 < tile_count) ? s_idx[tok0] : -1;
+    const int raw_r1 = (tok0 < 32 && 64 + tok0 < tile_count) ? s_idx[64 + tok0] : -1;
+    const int safe_r0 = (raw_r0 >= 0) ? raw_r0 : 0;
+    const int safe_r1 = (raw_r1 >= 0) ? raw_r1 : 0;
+    const _Float16 * const a_ptr0 = input_f16 + size_t(safe_r0) * cols + c8 * 8;
+    const _Float16 * const a_ptr1 = input_f16 + size_t(safe_r1) * cols + c8 * 8;
+    const bool valid_r0 = (raw_r0 >= 0);
+    const bool valid_r1 = (raw_r1 >= 0);
+    const bool has_top32 = (tile_count > 64);
+    lds_sync();
+
+    const int a_col0 = (c8 ^ ((tok0 >> 1) & 3)) * 8;
+    const int a_col1 = (c8 ^ (((64 + tok0) >> 1) & 3)) * 8;
+    auto load_a = [&](int kb, uint4 & x0, uint4 & x1) {
+        const size_t k_off = size_t(kb) * 32;
+        x0 = valid_r0 ? *reinterpret_cast<const uint4 *>(a_ptr0 + k_off) : uint4{0u, 0u, 0u, 0u};
+        if (has_top32 && tok0 < 32) {
+            x1 = valid_r1 ? *reinterpret_cast<const uint4 *>(a_ptr1 + k_off) : uint4{0u, 0u, 0u, 0u};
+        }
+    };
+    auto store_a = [&](const uint4 & x0, const uint4 & x1) {
+        *reinterpret_cast<uint4 *>(&As[tok0][a_col0]) = x0;
+        if (has_top32 && tok0 < 32) {
+            *reinterpret_cast<uint4 *>(&As[64 + tok0][a_col1]) = x1;
+        }
+    };
+
+    const int coop_mt = blockIdx.x * 4 + wave_m;
+    const TileQuant * const b_tiles = bank
+        + (size_t(tile_expert) * m_tiles_total + readfirst_i(coop_mt)) * k_blocks
+        + (readfirst_i(wave_n) ? up_tile_offset : 0);
+    using CoopRaw = typename TileCoopRawSelector<TileQuant>::type;
+    const int b_swz = (a_lane >> 1) & 3;
+    const int b_col_lo = (coop_b_c8_lo(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    const int b_col_hi = (coop_b_c8_hi(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    auto store_b = [&](const uint4 & b_lo, const uint4 & b_hi) {
+        *reinterpret_cast<uint4 *>(&Bs[wave_m][wave_n][a_lane][b_col_lo]) = b_lo;
+        *reinterpret_cast<uint4 *>(&Bs[wave_m][wave_n][a_lane][b_col_hi]) = b_hi;
+    };
+
+    {
+        uint4 x0{}, x1{};
+        load_a(0, x0, x1);
+        const CoopRaw raw0 = load_coop_b(b_tiles[0], a_lane, half_wave);
+        store_a(x0, x1);
+        store_b(unpack_coop_b_lo(raw0), unpack_coop_b_hi(raw0));
+    }
+    lds_sync();
+
+    const int row_a0 = wave_n * 16 + a_lane;
+    const int row_a1 = (2 + wave_n) * 16 + a_lane;
+    const int row_a2 = (4 + wave_n) * 16 + a_lane;
+    const bool do_n0 = (wave_n * 16 < tile_count);
+    const bool do_n1 = ((2 + wave_n) * 16 < tile_count);
+    const bool do_n2 = ((4 + wave_n) * 16 < tile_count);
+    InklingAccumulator acc_g[3]{};
+    InklingAccumulator acc_u[3]{};
+
+    auto compute_kk = [&](int kk, auto has_n1_tag, auto has_n2_tag) {
+        constexpr bool HasN1 = decltype(has_n1_tag)::value;
+        constexpr bool HasN2 = decltype(has_n2_tag)::value;
+        const auto a0 = inkling_load_frag_swz32(As, row_a0, kk);
+        InklingHalfFragment a1{}, a2{};
+        if constexpr (HasN1) a1 = inkling_load_frag_swz32(As, row_a1, kk);
+        if constexpr (HasN2) a2 = inkling_load_frag_swz32(As, row_a2, kk);
+        const auto bg = inkling_load_frag_swz32(Bs[wave_m][0], a_lane, kk);
+        const auto bu = inkling_load_frag_swz32(Bs[wave_m][1], a_lane, kk);
+        sched_barrier0();
+        acc_g[0] = inkling_wmma_mma(a0, bg, acc_g[0]);
+        if constexpr (HasN1) acc_g[1] = inkling_wmma_mma(a1, bg, acc_g[1]);
+        if constexpr (HasN2) acc_g[2] = inkling_wmma_mma(a2, bg, acc_g[2]);
+        sched_barrier0();
+        acc_u[0] = inkling_wmma_mma(a0, bu, acc_u[0]);
+        if constexpr (HasN1) acc_u[1] = inkling_wmma_mma(a1, bu, acc_u[1]);
+        if constexpr (HasN2) acc_u[2] = inkling_wmma_mma(a2, bu, acc_u[2]);
+        sched_barrier0();
+    };
+
+    #pragma nounroll
+    for (int kb = 0; ; ++kb) {
+        const bool has_next = (kb + 1 < k_blocks);
+        uint4 x_nxt0{}, x_nxt1{};
+        CoopRaw raw_nxt{};
+        if (has_next) {
+            load_a(kb + 1, x_nxt0, x_nxt1);
+            raw_nxt = load_coop_b(b_tiles[kb + 1], a_lane, half_wave);
+        }
+        if (do_n2) compute_kk(0, std::true_type{}, std::true_type{});
+        else if (do_n1) compute_kk(0, std::true_type{}, std::false_type{});
+        else if (do_n0) compute_kk(0, std::false_type{}, std::false_type{});
+        if (do_n2) compute_kk(16, std::true_type{}, std::true_type{});
+        else if (do_n1) compute_kk(16, std::true_type{}, std::false_type{});
+        else if (do_n0) compute_kk(16, std::false_type{}, std::false_type{});
+        if (!has_next) break;
+        const uint4 b_lo = unpack_coop_b_lo(raw_nxt);
+        const uint4 b_hi = unpack_coop_b_hi(raw_nxt);
+        lds_sync();
+        store_a(x_nxt0, x_nxt1);
+        store_b(b_lo, b_hi);
+        lds_sync();
+    }
+
+    lds_sync();
+    int * s_jobs = reinterpret_cast<int *>(&As[0][0]);
+    if (threadIdx.x < 96) {
+        s_jobs[threadIdx.x] = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+    }
+    lds_sync();
+
+    const int row = (blockIdx.x * 4 + wave_m) * 16 + a_lane;
+    #pragma unroll
+    for (int in = 0; in < 3; ++in) {
+        if ((in == 0 && do_n0) || (in == 1 && do_n1) || (in == 2 && do_n2)) {
+            const int c_base = (in * 2 + wave_n) * 16;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int tok = c_base + 2 * i + half_wave;
+                const int j = (tok < tile_count) ? s_jobs[tok] : -1;
+                if (j >= 0) {
+                    hidden_f16[size_t(j) * intermediate + row] =
+                        static_cast<_Float16>(fast_situ(acc_g[in][i], acc_u[in][i]));
+                }
+            }
+        }
+    }
+}
+
+template<class TileQuant>
+__global__ __launch_bounds__(256, 8) void expert_wmma_repacked_f16_down_coop96(
+        const TileQuant * bank, const _Float16 * hidden_f16, int tokens,
+        const int * expert_jobs, const ExpertTile * tiles, _Float16 * output_f16) {
+    constexpr int cols = intermediate;
+    constexpr int rows = width;
+    constexpr int k_blocks = cols / 32;
+    constexpr int m_tiles_total = width / 16;
+
+    const ExpertTile tile = tiles[blockIdx.y];
+    const int tile_expert = readfirst_i(tile.expert);
+    if (tile_expert < 0) return;
+    const int tile_count = readfirst_i(tile.count);
+    const int tile_first = readfirst_i(tile.first_job);
+
+    const int wave_id = threadIdx.x >> 5;
+    const int wave_m = wave_id >> 1;
+    const int wave_n = wave_id & 1;
+    const int lane = threadIdx.x & 31;
+    const int a_lane = lane & 15;
+    const int half_wave = lane >> 4;
+    const int c8 = threadIdx.x & 3;
+    const int tok0 = threadIdx.x >> 2;
+
+    alignas(16) __shared__ _Float16 Bs[4][2][16][32];
+    alignas(16) __shared__ _Float16 As[96][32];
+
+    int * s_idx = reinterpret_cast<int *>(&As[0][0]);
+    if (threadIdx.x < 96) {
+        s_idx[threadIdx.x] = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+    }
+    lds_sync();
+
+    const int raw_r0 = (tok0 < tile_count) ? s_idx[tok0] : -1;
+    const int raw_r1 = (tok0 < 32 && 64 + tok0 < tile_count) ? s_idx[64 + tok0] : -1;
+    const int safe_r0 = (raw_r0 >= 0) ? raw_r0 : 0;
+    const int safe_r1 = (raw_r1 >= 0) ? raw_r1 : 0;
+    const _Float16 * const a_ptr0 = hidden_f16 + size_t(safe_r0) * cols + c8 * 8;
+    const _Float16 * const a_ptr1 = hidden_f16 + size_t(safe_r1) * cols + c8 * 8;
+    const bool valid_r0 = (raw_r0 >= 0);
+    const bool valid_r1 = (raw_r1 >= 0);
+    const bool has_top32 = (tile_count > 64);
+    lds_sync();
+
+    const int a_col0 = (c8 ^ ((tok0 >> 1) & 3)) * 8;
+    const int a_col1 = (c8 ^ (((64 + tok0) >> 1) & 3)) * 8;
+    auto load_a = [&](int kb, uint4 & x0, uint4 & x1) {
+        const size_t k_off = size_t(kb) * 32;
+        x0 = valid_r0 ? *reinterpret_cast<const uint4 *>(a_ptr0 + k_off) : uint4{0u, 0u, 0u, 0u};
+        if (has_top32 && tok0 < 32) {
+            x1 = valid_r1 ? *reinterpret_cast<const uint4 *>(a_ptr1 + k_off) : uint4{0u, 0u, 0u, 0u};
+        }
+    };
+    auto store_a = [&](const uint4 & x0, const uint4 & x1) {
+        *reinterpret_cast<uint4 *>(&As[tok0][a_col0]) = x0;
+        if (has_top32 && tok0 < 32) {
+            *reinterpret_cast<uint4 *>(&As[64 + tok0][a_col1]) = x1;
+        }
+    };
+
+    const int coop_mt = blockIdx.x * 8 + wave_id;
+    const TileQuant * const b_tiles = bank + (size_t(tile_expert) * m_tiles_total + readfirst_i(coop_mt)) * k_blocks;
+    using CoopRaw = typename TileCoopRawSelector<TileQuant>::type;
+    const int b_swz = (a_lane >> 1) & 3;
+    const int b_col_lo = (coop_b_c8_lo(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    const int b_col_hi = (coop_b_c8_hi(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    auto store_b = [&](const uint4 & b_lo, const uint4 & b_hi) {
+        *reinterpret_cast<uint4 *>(&Bs[wave_m][wave_n][a_lane][b_col_lo]) = b_lo;
+        *reinterpret_cast<uint4 *>(&Bs[wave_m][wave_n][a_lane][b_col_hi]) = b_hi;
+    };
+
+    {
+        uint4 x0{}, x1{};
+        load_a(0, x0, x1);
+        const CoopRaw raw0 = load_coop_b(b_tiles[0], a_lane, half_wave);
+        store_a(x0, x1);
+        store_b(unpack_coop_b_lo(raw0), unpack_coop_b_hi(raw0));
+    }
+    lds_sync();
+
+    const int row_a0 = wave_n * 16 + a_lane;
+    const int row_a1 = (2 + wave_n) * 16 + a_lane;
+    const int row_a2 = (4 + wave_n) * 16 + a_lane;
+    const bool do_n0 = (wave_n * 16 < tile_count);
+    const bool do_n1 = ((2 + wave_n) * 16 < tile_count);
+    const bool do_n2 = ((4 + wave_n) * 16 < tile_count);
+    InklingAccumulator acc[2][3]{};
+
+    auto compute_kk = [&](int kk, auto has_n1_tag, auto has_n2_tag) {
+        constexpr bool HasN1 = decltype(has_n1_tag)::value;
+        constexpr bool HasN2 = decltype(has_n2_tag)::value;
+        const auto a0 = inkling_load_frag_swz32(As, row_a0, kk);
+        InklingHalfFragment a1{}, a2{};
+        if constexpr (HasN1) a1 = inkling_load_frag_swz32(As, row_a1, kk);
+        if constexpr (HasN2) a2 = inkling_load_frag_swz32(As, row_a2, kk);
+        const auto b0 = inkling_load_frag_swz32(Bs[wave_m][0], a_lane, kk);
+        const auto b1 = inkling_load_frag_swz32(Bs[wave_m][1], a_lane, kk);
+        sched_barrier0();
+        acc[0][0] = inkling_wmma_mma(a0, b0, acc[0][0]);
+        if constexpr (HasN1) acc[0][1] = inkling_wmma_mma(a1, b0, acc[0][1]);
+        if constexpr (HasN2) acc[0][2] = inkling_wmma_mma(a2, b0, acc[0][2]);
+        sched_barrier0();
+        acc[1][0] = inkling_wmma_mma(a0, b1, acc[1][0]);
+        if constexpr (HasN1) acc[1][1] = inkling_wmma_mma(a1, b1, acc[1][1]);
+        if constexpr (HasN2) acc[1][2] = inkling_wmma_mma(a2, b1, acc[1][2]);
+        sched_barrier0();
+    };
+
+    #pragma nounroll
+    for (int kb = 0; ; ++kb) {
+        const bool has_next = (kb + 1 < k_blocks);
+        uint4 x_nxt0{}, x_nxt1{};
+        CoopRaw raw_nxt{};
+        if (has_next) {
+            load_a(kb + 1, x_nxt0, x_nxt1);
+            raw_nxt = load_coop_b(b_tiles[kb + 1], a_lane, half_wave);
+        }
+        if (do_n2) compute_kk(0, std::true_type{}, std::true_type{});
+        else if (do_n1) compute_kk(0, std::true_type{}, std::false_type{});
+        else if (do_n0) compute_kk(0, std::false_type{}, std::false_type{});
+        if (do_n2) compute_kk(16, std::true_type{}, std::true_type{});
+        else if (do_n1) compute_kk(16, std::true_type{}, std::false_type{});
+        else if (do_n0) compute_kk(16, std::false_type{}, std::false_type{});
+        if (!has_next) break;
+        const uint4 b_lo = unpack_coop_b_lo(raw_nxt);
+        const uint4 b_hi = unpack_coop_b_hi(raw_nxt);
+        lds_sync();
+        store_a(x_nxt0, x_nxt1);
+        store_b(b_lo, b_hi);
+        lds_sync();
+    }
+
+    lds_sync();
+    int * s_jobs = reinterpret_cast<int *>(&As[0][0]);
+    if (threadIdx.x < 96) {
+        s_jobs[threadIdx.x] = (threadIdx.x < tile_count)
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+    }
+    lds_sync();
+
+    const int row_base = (blockIdx.x * 8 + wave_m * 2) * 16 + a_lane;
+    #pragma unroll
+    for (int in = 0; in < 3; ++in) {
+        if ((in == 0 && do_n0) || (in == 1 && do_n1) || (in == 2 && do_n2)) {
+            const int c_base = (in * 2 + wave_n) * 16;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int tok = c_base + 2 * i + half_wave;
                 const int j = (tok < tile_count) ? s_jobs[tok] : -1;
                 if (j >= 0) {
                     #pragma unroll
-                    for (int bm = 0; bm < BM; ++bm) {
-                        const int row = row_base + bm * 16;
-                        output_f16[size_t(j) * rows + row] = static_cast<_Float16>(acc[bm][in][i]);
+                    for (int bm = 0; bm < 2; ++bm) {
+                        output_f16[size_t(j) * rows + row_base + bm * 16] = static_cast<_Float16>(acc[bm][in][i]);
                     }
                 }
             }
@@ -4398,7 +7646,8 @@ __global__ __launch_bounds__(256, N_TILE == 192 ? 4 : 8) void expert_wmma_repack
 template<class TileQuant>
 __global__ __launch_bounds__(128, 8) void expert_wmma_repacked_f16_gate_coop32(
         const TileQuant * bank, const _Float16 * input_f16, int tokens,
-        const int * expert_jobs, const ExpertTile * tiles, _Float16 * hidden_f16) {
+        const int * expert_jobs, const ExpertTile * tiles, _Float16 * hidden_f16,
+        const float * exp_scale = nullptr, const uint32_t * exp_off = nullptr) {
     constexpr int cols = width;
     constexpr int matrix_rows = 2 * intermediate;
     constexpr int k_blocks = cols / 32;
@@ -4422,8 +7671,8 @@ __global__ __launch_bounds__(128, 8) void expert_wmma_repacked_f16_gate_coop32(
 
     __shared__ int tile_jobs[32];
     __shared__ int tile_in_rows[32];
-    alignas(16) __shared__ _Float16 As[32][40];
-    alignas(16) __shared__ _Float16 Bs[2][2][16][40];
+    alignas(16) __shared__ _Float16 As[2][32][32];
+    alignas(16) __shared__ _Float16 Bs[2][2][2][16][32];
 
     if (threadIdx.x < 32) {
         const int job = threadIdx.x < tile_count
@@ -4433,72 +7682,85 @@ __global__ __launch_bounds__(128, 8) void expert_wmma_repacked_f16_gate_coop32(
     }
     lds_sync();
 
-    const int row0 = tile_in_rows[0] >= 0 ? tile_in_rows[0] : 0;
-    const int in_row = tile_in_rows[tok_g] >= 0 ? tile_in_rows[tok_g] : row0;
+    const int raw_row = tile_in_rows[tok_g];
+    const bool valid_a = (raw_row >= 0);
+    const _Float16 * const a_ptr = input_f16 + size_t(valid_a ? raw_row : 0) * cols + c8 * 8;
+    const int a_col = (c8 ^ ((tok_g >> 1) & 3)) * 8;
     auto load_a = [&](int kb) {
-        return *reinterpret_cast<const uint4 *>(&input_f16[size_t(in_row) * cols + kb * 32 + c8 * 8]);
+        return valid_a ? *reinterpret_cast<const uint4 *>(a_ptr + size_t(kb) * 32) : uint4{0u, 0u, 0u, 0u};
     };
-    auto store_a = [&](uint4 x) {
-        *reinterpret_cast<uint4 *>(&As[tok_g][c8 * 8]) = x;
-    };
-    auto store_b = [&](const InklingHalfFragment & frag) {
-        static_assert(sizeof(InklingHalfFragment) == 32, "InklingHalfFragment must be 32 bytes");
-        __builtin_memcpy(&Bs[wave_m][wave_n][a_lane][half_wave * 16], &frag, 32);
+    auto store_a = [&](int buf, uint4 x) {
+        *reinterpret_cast<uint4 *>(&As[buf][tok_g][a_col]) = x;
     };
 
     const int coop_mt = blockIdx.x * 2 + wave_m;
     const TileQuant * const b_tiles = bank
         + (size_t(tile_expert) * m_tiles_total + readfirst_i(coop_mt)) * k_blocks
         + (readfirst_i(wave_n) ? up_tile_offset : 0);
-    using HalfRaw = typename TileHalfRawSelector<TileQuant>::type;
+    using CoopRaw = typename TileCoopRawSelector<TileQuant>::type;
+    const int b_swz = (a_lane >> 1) & 3;
+    const int b_col_lo = (coop_b_c8_lo(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    const int b_col_hi = (coop_b_c8_hi(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    auto store_b = [&](int buf, const CoopRaw & raw) {
+        *reinterpret_cast<uint4 *>(&Bs[buf][wave_m][wave_n][a_lane][b_col_lo]) = unpack_coop_b_lo(raw);
+        *reinterpret_cast<uint4 *>(&Bs[buf][wave_m][wave_n][a_lane][b_col_hi]) = unpack_coop_b_hi(raw);
+    };
 
     {
         const uint4 x0 = load_a(0);
-        const HalfRaw raw0 = load_tile_half(b_tiles[0], a_lane, half_wave);
-        store_a(x0);
-        store_b(decode_tile_half(raw0, half_wave));
+        const CoopRaw raw0 = load_coop_b(b_tiles[0], a_lane, half_wave);
+        store_a(0, x0);
+        store_b(0, raw0);
     }
     lds_sync();
 
     const int c_base0 = wave_n * 16;
+    const bool active_n = (wave_n == 0) || (tile_count > 16);
     InklingAccumulator acc_g{};
     InklingAccumulator acc_u{};
 
-    auto compute_tile = [&]() {
+    auto compute_tile = [&](int buf) {
+        if (!active_n) return;
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 16) {
-            const auto a0 = inkling_load_frag(&As[c_base0 + a_lane][kk]);
-            const auto bg = inkling_load_frag(&Bs[wave_m][0][a_lane][kk]);
-            const auto bu = inkling_load_frag(&Bs[wave_m][1][a_lane][kk]);
-            sched_barrier0();
+            const auto a0 = inkling_load_frag_swz32(As[buf], c_base0 + a_lane, kk);
+            const auto bg = inkling_load_frag_swz32(Bs[buf][wave_m][0], a_lane, kk);
+            const auto bu = inkling_load_frag_swz32(Bs[buf][wave_m][1], a_lane, kk);
             acc_g = inkling_wmma_mma(a0, bg, acc_g);
-            sched_barrier0();
             acc_u = inkling_wmma_mma(a0, bu, acc_u);
-            sched_barrier0();
         }
     };
 
+    int buf = 0;
     #pragma nounroll
     for (int kb = 0; kb + 1 < k_blocks; ++kb) {
         const uint4 x_nxt = load_a(kb + 1);
-        const HalfRaw raw_nxt = load_tile_half(b_tiles[kb + 1], a_lane, half_wave);
-        compute_tile();
-        const InklingHalfFragment b_nxt = decode_tile_half(raw_nxt, half_wave);
+        const CoopRaw raw_nxt = load_coop_b(b_tiles[kb + 1], a_lane, half_wave);
+        compute_tile(buf);
+        const int nxt = buf ^ 1;
+        store_a(nxt, x_nxt);
+        store_b(nxt, raw_nxt);
         lds_sync();
-        store_a(x_nxt);
-        store_b(b_nxt);
-        lds_sync();
+        buf = nxt;
     }
-    compute_tile();
+    compute_tile(buf);
 
+    if (!active_n) return;
+    const float es = (std::is_same_v<TileQuant, NVFP4Tile16> && exp_scale) ? exp_scale[tile_expert] : 1.0f;
+    const int slot_base = exp_off ? (readfirst_i(int(exp_off[tile_expert])) + tile_first) : 0;
     const int row = (blockIdx.x * 2 + wave_m) * 16 + a_lane;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int tok = c_base0 + 2 * i + half_wave;
-        const int j = (tok < tile_count) ? tile_jobs[tok] : -1;
+        const int j = (tok < tile_count) ? (exp_off ? (slot_base + tok) : tile_jobs[tok]) : -1;
         if (j >= 0) {
-            hidden_f16[size_t(j) * intermediate + row] =
-                static_cast<_Float16>(fast_situ(acc_g[i], acc_u[i]));
+            if constexpr (std::is_same_v<TileQuant, NVFP4Tile16>) {
+                hidden_f16[size_t(j) * intermediate + row] =
+                    static_cast<_Float16>(fast_situ(acc_g[i] * es, acc_u[i] * es));
+            } else {
+                hidden_f16[size_t(j) * intermediate + row] =
+                    static_cast<_Float16>(fast_situ(acc_g[i], acc_u[i]));
+            }
         }
     }
 }
@@ -4506,7 +7768,8 @@ __global__ __launch_bounds__(128, 8) void expert_wmma_repacked_f16_gate_coop32(
 template<class TileQuant>
 __global__ __launch_bounds__(128, 8) void expert_wmma_repacked_f16_down_coop32(
         const TileQuant * bank, const _Float16 * hidden_f16, int tokens,
-        const int * expert_jobs, const ExpertTile * tiles, _Float16 * output_f16) {
+        const int * expert_jobs, const ExpertTile * tiles, _Float16 * output_f16,
+        const float * exp_scale = nullptr, const uint32_t * exp_off = nullptr) {
     constexpr int cols = intermediate;
     constexpr int rows = width;
     constexpr int k_blocks = cols / 32;
@@ -4528,8 +7791,8 @@ __global__ __launch_bounds__(128, 8) void expert_wmma_repacked_f16_down_coop32(
     const int tok_g = threadIdx.x >> 2;
 
     __shared__ int tile_jobs[32];
-    alignas(16) __shared__ _Float16 As[32][40];
-    alignas(16) __shared__ _Float16 Bs[2][2][16][40];
+    alignas(16) __shared__ _Float16 As[2][32][32];
+    alignas(16) __shared__ _Float16 Bs[2][2][2][16][32];
 
     if (threadIdx.x < 32) {
         tile_jobs[threadIdx.x] = threadIdx.x < tile_count
@@ -4537,61 +7800,69 @@ __global__ __launch_bounds__(128, 8) void expert_wmma_repacked_f16_down_coop32(
     }
     lds_sync();
 
-    const int job0 = tile_jobs[0] >= 0 ? tile_jobs[0] : 0;
-    const int b_job = tile_jobs[tok_g] >= 0 ? tile_jobs[tok_g] : job0;
+    const int slot_base = exp_off ? (readfirst_i(int(exp_off[tile_expert])) + tile_first) : 0;
+    const int raw_job = exp_off ? ((tok_g < tile_count) ? (slot_base + tok_g) : -1) : tile_jobs[tok_g];
+    const bool valid_a = (raw_job >= 0);
+    const _Float16 * const a_ptr = hidden_f16 + size_t(valid_a ? raw_job : 0) * cols + c8 * 8;
+    const int a_col = (c8 ^ ((tok_g >> 1) & 3)) * 8;
     auto load_a = [&](int kb) {
-        return *reinterpret_cast<const uint4 *>(&hidden_f16[size_t(b_job) * cols + kb * 32 + c8 * 8]);
+        return valid_a ? *reinterpret_cast<const uint4 *>(a_ptr + size_t(kb) * 32) : uint4{0u, 0u, 0u, 0u};
     };
-    auto store_a = [&](uint4 x) {
-        *reinterpret_cast<uint4 *>(&As[tok_g][c8 * 8]) = x;
-    };
-    auto store_b = [&](const InklingHalfFragment & frag) {
-        static_assert(sizeof(InklingHalfFragment) == 32, "InklingHalfFragment must be 32 bytes");
-        __builtin_memcpy(&Bs[wave_m][wave_n][a_lane][half_wave * 16], &frag, 32);
+    auto store_a = [&](int buf, uint4 x) {
+        *reinterpret_cast<uint4 *>(&As[buf][tok_g][a_col]) = x;
     };
 
     const int coop_mt = blockIdx.x * 4 + wave_id;
     const TileQuant * const b_tiles = bank + (size_t(tile_expert) * m_tiles_total + readfirst_i(coop_mt)) * k_blocks;
-    using HalfRaw = typename TileHalfRawSelector<TileQuant>::type;
+    using CoopRaw = typename TileCoopRawSelector<TileQuant>::type;
+    const int b_swz = (a_lane >> 1) & 3;
+    const int b_col_lo = (coop_b_c8_lo(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    const int b_col_hi = (coop_b_c8_hi(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    auto store_b = [&](int buf, const CoopRaw & raw) {
+        *reinterpret_cast<uint4 *>(&Bs[buf][wave_m][wave_n][a_lane][b_col_lo]) = unpack_coop_b_lo(raw);
+        *reinterpret_cast<uint4 *>(&Bs[buf][wave_m][wave_n][a_lane][b_col_hi]) = unpack_coop_b_hi(raw);
+    };
 
     {
         const uint4 x0 = load_a(0);
-        const HalfRaw raw0 = load_tile_half(b_tiles[0], a_lane, half_wave);
-        store_a(x0);
-        store_b(decode_tile_half(raw0, half_wave));
+        const CoopRaw raw0 = load_coop_b(b_tiles[0], a_lane, half_wave);
+        store_a(0, x0);
+        store_b(0, raw0);
     }
     lds_sync();
 
     const int c_base0 = wave_n * 16;
+    const bool active_n = (wave_n == 0) || (tile_count > 16);
     InklingAccumulator acc[2]{};
 
-    auto compute_tile = [&]() {
+    auto compute_tile = [&](int buf) {
+        if (!active_n) return;
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 16) {
-            const auto a0 = inkling_load_frag(&As[c_base0 + a_lane][kk]);
-            const auto b0 = inkling_load_frag(&Bs[wave_m][0][a_lane][kk]);
-            const auto b1 = inkling_load_frag(&Bs[wave_m][1][a_lane][kk]);
-            sched_barrier0();
+            const auto a0 = inkling_load_frag_swz32(As[buf], c_base0 + a_lane, kk);
+            const auto b0 = inkling_load_frag_swz32(Bs[buf][wave_m][0], a_lane, kk);
+            const auto b1 = inkling_load_frag_swz32(Bs[buf][wave_m][1], a_lane, kk);
             acc[0] = inkling_wmma_mma(a0, b0, acc[0]);
-            sched_barrier0();
             acc[1] = inkling_wmma_mma(a0, b1, acc[1]);
-            sched_barrier0();
         }
     };
 
+    int buf = 0;
     #pragma nounroll
     for (int kb = 0; kb + 1 < k_blocks; ++kb) {
         const uint4 x_nxt = load_a(kb + 1);
-        const HalfRaw raw_nxt = load_tile_half(b_tiles[kb + 1], a_lane, half_wave);
-        compute_tile();
-        const InklingHalfFragment b_nxt = decode_tile_half(raw_nxt, half_wave);
+        const CoopRaw raw_nxt = load_coop_b(b_tiles[kb + 1], a_lane, half_wave);
+        compute_tile(buf);
+        const int nxt = buf ^ 1;
+        store_a(nxt, x_nxt);
+        store_b(nxt, raw_nxt);
         lds_sync();
-        store_a(x_nxt);
-        store_b(b_nxt);
-        lds_sync();
+        buf = nxt;
     }
-    compute_tile();
+    compute_tile(buf);
 
+    if (!active_n) return;
+    const float es = (std::is_same_v<TileQuant, NVFP4Tile16> && exp_scale) ? exp_scale[tile_expert] : 1.0f;
     const int row_base = (blockIdx.x * 4 + wave_m * 2) * 16 + a_lane;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -4600,7 +7871,250 @@ __global__ __launch_bounds__(128, 8) void expert_wmma_repacked_f16_down_coop32(
         if (j >= 0) {
             #pragma unroll
             for (int bm = 0; bm < 2; ++bm) {
-                output_f16[size_t(j) * rows + row_base + bm * 16] = static_cast<_Float16>(acc[bm][i]);
+                if constexpr (std::is_same_v<TileQuant, NVFP4Tile16>) {
+                    output_f16[size_t(j) * rows + row_base + bm * 16] = static_cast<_Float16>(acc[bm][i] * es);
+                } else {
+                    output_f16[size_t(j) * rows + row_base + bm * 16] = static_cast<_Float16>(acc[bm][i]);
+                }
+            }
+        }
+    }
+}
+
+template<class TileQuant>
+__global__ __launch_bounds__(128, 6) void expert_wmma_repacked_f16_gate_coop16(
+        const TileQuant * bank, const _Float16 * input_f16, int tokens,
+        const int * expert_jobs, const ExpertTile * tiles, _Float16 * hidden_f16,
+        const float * exp_scale = nullptr) {
+    constexpr int cols = width;
+    constexpr int matrix_rows = 2 * intermediate;
+    constexpr int k_blocks = cols / 32;
+    constexpr int m_tiles_total = matrix_rows / 16;
+    constexpr int up_tile_offset = (intermediate / 16) * k_blocks;
+
+    const ExpertTile tile = tiles[blockIdx.y];
+    const int tile_expert = readfirst_i(tile.expert);
+    if (tile_expert < 0) return;
+    const int tile_count = readfirst_i(tile.count);
+    const int tile_first = readfirst_i(tile.first_job);
+
+    const int wave_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int a_lane = lane & 15;
+    const int half_wave = lane >> 4;
+    const int c8 = threadIdx.x & 3;
+    const int tok_g = threadIdx.x >> 2;
+
+    __shared__ int tile_jobs[16];
+    __shared__ int tile_in_rows[16];
+    alignas(16) __shared__ _Float16 As[2][16][32];
+    alignas(16) __shared__ _Float16 Bs[2][4][2][16][32];
+
+    if (threadIdx.x < 16) {
+        const int job = threadIdx.x < tile_count
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+        tile_jobs[threadIdx.x] = job;
+        tile_in_rows[threadIdx.x] = job >= 0 ? job / routes : -1;
+    }
+    lds_sync();
+
+    const bool is_a_loader = (threadIdx.x < 64);
+    const int raw_row = is_a_loader ? tile_in_rows[tok_g] : -1;
+    const bool valid_a = (raw_row >= 0);
+    const _Float16 * const a_ptr = input_f16 + size_t(valid_a ? raw_row : 0) * cols + c8 * 8;
+    const int a_col = (c8 ^ ((tok_g >> 1) & 3)) * 8;
+    auto load_a = [&](int kb) {
+        return valid_a ? *reinterpret_cast<const uint4 *>(a_ptr + size_t(kb) * 32) : uint4{0u, 0u, 0u, 0u};
+    };
+    auto store_a = [&](int buf, uint4 x) {
+        if (is_a_loader) *reinterpret_cast<uint4 *>(&As[buf][tok_g][a_col]) = x;
+    };
+
+    const int coop_mt = blockIdx.x * 4 + wave_id;
+    const TileQuant * const g_tiles = bank
+        + (size_t(tile_expert) * m_tiles_total + readfirst_i(coop_mt)) * k_blocks;
+    const TileQuant * const u_tiles = g_tiles + up_tile_offset;
+    using CoopRaw = typename TileCoopRawSelector<TileQuant>::type;
+    const int b_swz = (a_lane >> 1) & 3;
+    const int b_col_lo = (coop_b_c8_lo(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    const int b_col_hi = (coop_b_c8_hi(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    auto store_b = [&](int buf, const CoopRaw & rg, const CoopRaw & ru) {
+        *reinterpret_cast<uint4 *>(&Bs[buf][wave_id][0][a_lane][b_col_lo]) = unpack_coop_b_lo(rg);
+        *reinterpret_cast<uint4 *>(&Bs[buf][wave_id][0][a_lane][b_col_hi]) = unpack_coop_b_hi(rg);
+        *reinterpret_cast<uint4 *>(&Bs[buf][wave_id][1][a_lane][b_col_lo]) = unpack_coop_b_lo(ru);
+        *reinterpret_cast<uint4 *>(&Bs[buf][wave_id][1][a_lane][b_col_hi]) = unpack_coop_b_hi(ru);
+    };
+
+    {
+        const uint4 x0 = load_a(0);
+        const CoopRaw rg0 = load_coop_b(g_tiles[0], a_lane, half_wave);
+        const CoopRaw ru0 = load_coop_b(u_tiles[0], a_lane, half_wave);
+        store_a(0, x0);
+        store_b(0, rg0, ru0);
+    }
+    lds_sync();
+
+    InklingAccumulator acc_g{};
+    InklingAccumulator acc_u{};
+    auto compute_tile = [&](int buf) {
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk += 16) {
+            const auto a0 = inkling_load_frag_swz32(As[buf], a_lane, kk);
+            const auto bg = inkling_load_frag_swz32(Bs[buf][wave_id][0], a_lane, kk);
+            const auto bu = inkling_load_frag_swz32(Bs[buf][wave_id][1], a_lane, kk);
+            sched_barrier0();
+            acc_g = inkling_wmma_mma(a0, bg, acc_g);
+            sched_barrier0();
+            acc_u = inkling_wmma_mma(a0, bu, acc_u);
+            sched_barrier0();
+        }
+    };
+
+    int buf = 0;
+    #pragma nounroll
+    for (int kb = 0; kb + 1 < k_blocks; ++kb) {
+        const uint4 x_nxt = load_a(kb + 1);
+        const CoopRaw rg_nxt = load_coop_b(g_tiles[kb + 1], a_lane, half_wave);
+        const CoopRaw ru_nxt = load_coop_b(u_tiles[kb + 1], a_lane, half_wave);
+        compute_tile(buf);
+        const int nxt = buf ^ 1;
+        store_a(nxt, x_nxt);
+        store_b(nxt, rg_nxt, ru_nxt);
+        lds_sync();
+        buf = nxt;
+    }
+    compute_tile(buf);
+
+    const float es = (std::is_same_v<TileQuant, NVFP4Tile16> && exp_scale) ? exp_scale[tile_expert] : 1.0f;
+    const int row = coop_mt * 16 + a_lane;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int tok = 2 * i + half_wave;
+        const int j = (tok < tile_count) ? tile_jobs[tok] : -1;
+        if (j >= 0) {
+            if constexpr (std::is_same_v<TileQuant, NVFP4Tile16>) {
+                hidden_f16[size_t(j) * intermediate + row] =
+                    static_cast<_Float16>(fast_situ(acc_g[i] * es, acc_u[i] * es));
+            } else {
+                hidden_f16[size_t(j) * intermediate + row] =
+                    static_cast<_Float16>(fast_situ(acc_g[i], acc_u[i]));
+            }
+        }
+    }
+}
+
+template<class TileQuant>
+__global__ __launch_bounds__(128, 6) void expert_wmma_repacked_f16_down_coop16(
+        const TileQuant * bank, const _Float16 * hidden_f16, int tokens,
+        const int * expert_jobs, const ExpertTile * tiles, _Float16 * output_f16,
+        const float * exp_scale = nullptr) {
+    constexpr int cols = intermediate;
+    constexpr int rows = width;
+    constexpr int k_blocks = cols / 32;
+    constexpr int m_tiles_total = width / 16;
+
+    const ExpertTile tile = tiles[blockIdx.y];
+    const int tile_expert = readfirst_i(tile.expert);
+    if (tile_expert < 0) return;
+    const int tile_count = readfirst_i(tile.count);
+    const int tile_first = readfirst_i(tile.first_job);
+
+    const int wave_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int a_lane = lane & 15;
+    const int half_wave = lane >> 4;
+    const int c8 = threadIdx.x & 3;
+    const int tok_g = threadIdx.x >> 2;
+
+    __shared__ int tile_jobs[16];
+    alignas(16) __shared__ _Float16 As[2][16][32];
+    alignas(16) __shared__ _Float16 Bs[2][4][2][16][32];
+
+    if (threadIdx.x < 16) {
+        tile_jobs[threadIdx.x] = threadIdx.x < tile_count
+            ? expert_jobs[size_t(tile_expert) * tokens + tile_first + threadIdx.x] : -1;
+    }
+    lds_sync();
+
+    const bool is_a_loader = (threadIdx.x < 64);
+    const int raw_job = is_a_loader ? tile_jobs[tok_g] : -1;
+    const bool valid_a = (raw_job >= 0);
+    const _Float16 * const a_ptr = hidden_f16 + size_t(valid_a ? raw_job : 0) * cols + c8 * 8;
+    const int a_col = (c8 ^ ((tok_g >> 1) & 3)) * 8;
+    auto load_a = [&](int kb) {
+        return valid_a ? *reinterpret_cast<const uint4 *>(a_ptr + size_t(kb) * 32) : uint4{0u, 0u, 0u, 0u};
+    };
+    auto store_a = [&](int buf, uint4 x) {
+        if (is_a_loader) *reinterpret_cast<uint4 *>(&As[buf][tok_g][a_col]) = x;
+    };
+
+    const int mt0 = blockIdx.x * 8 + wave_id * 2;
+    const TileQuant * const b0_tiles = bank + (size_t(tile_expert) * m_tiles_total + readfirst_i(mt0)) * k_blocks;
+    const TileQuant * const b1_tiles = b0_tiles + k_blocks;
+    using CoopRaw = typename TileCoopRawSelector<TileQuant>::type;
+    const int b_swz = (a_lane >> 1) & 3;
+    const int b_col_lo = (coop_b_c8_lo(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    const int b_col_hi = (coop_b_c8_hi(CoopRaw{}, half_wave) ^ b_swz) * 8;
+    auto store_b = [&](int buf, const CoopRaw & r0, const CoopRaw & r1) {
+        *reinterpret_cast<uint4 *>(&Bs[buf][wave_id][0][a_lane][b_col_lo]) = unpack_coop_b_lo(r0);
+        *reinterpret_cast<uint4 *>(&Bs[buf][wave_id][0][a_lane][b_col_hi]) = unpack_coop_b_hi(r0);
+        *reinterpret_cast<uint4 *>(&Bs[buf][wave_id][1][a_lane][b_col_lo]) = unpack_coop_b_lo(r1);
+        *reinterpret_cast<uint4 *>(&Bs[buf][wave_id][1][a_lane][b_col_hi]) = unpack_coop_b_hi(r1);
+    };
+
+    {
+        const uint4 x0 = load_a(0);
+        const CoopRaw r0 = load_coop_b(b0_tiles[0], a_lane, half_wave);
+        const CoopRaw r1 = load_coop_b(b1_tiles[0], a_lane, half_wave);
+        store_a(0, x0);
+        store_b(0, r0, r1);
+    }
+    lds_sync();
+
+    InklingAccumulator acc[2]{};
+    auto compute_tile = [&](int buf) {
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk += 16) {
+            const auto a0 = inkling_load_frag_swz32(As[buf], a_lane, kk);
+            const auto b0 = inkling_load_frag_swz32(Bs[buf][wave_id][0], a_lane, kk);
+            const auto b1 = inkling_load_frag_swz32(Bs[buf][wave_id][1], a_lane, kk);
+            sched_barrier0();
+            acc[0] = inkling_wmma_mma(a0, b0, acc[0]);
+            sched_barrier0();
+            acc[1] = inkling_wmma_mma(a0, b1, acc[1]);
+            sched_barrier0();
+        }
+    };
+
+    int buf = 0;
+    #pragma nounroll
+    for (int kb = 0; kb + 1 < k_blocks; ++kb) {
+        const uint4 x_nxt = load_a(kb + 1);
+        const CoopRaw r0_nxt = load_coop_b(b0_tiles[kb + 1], a_lane, half_wave);
+        const CoopRaw r1_nxt = load_coop_b(b1_tiles[kb + 1], a_lane, half_wave);
+        compute_tile(buf);
+        const int nxt = buf ^ 1;
+        store_a(nxt, x_nxt);
+        store_b(nxt, r0_nxt, r1_nxt);
+        lds_sync();
+        buf = nxt;
+    }
+    compute_tile(buf);
+
+    const float es = (std::is_same_v<TileQuant, NVFP4Tile16> && exp_scale) ? exp_scale[tile_expert] : 1.0f;
+    const int row_base = mt0 * 16 + a_lane;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int tok = 2 * i + half_wave;
+        const int j = (tok < tile_count) ? tile_jobs[tok] : -1;
+        if (j >= 0) {
+            #pragma unroll
+            for (int bm = 0; bm < 2; ++bm) {
+                if constexpr (std::is_same_v<TileQuant, NVFP4Tile16>) {
+                    output_f16[size_t(j) * rows + row_base + bm * 16] = static_cast<_Float16>(acc[bm][i] * es);
+                } else {
+                    output_f16[size_t(j) * rows + row_base + bm * 16] = static_cast<_Float16>(acc[bm][i]);
+                }
             }
         }
     }
@@ -4882,18 +8396,24 @@ static int repacked_experts(const void * gate_up, const void * down, const float
     return hipGetLastError();
 }
 
-template<class TileQuant>
+template<class GateQuant, class DownQuant = GateQuant>
 static int repacked_experts_f16(const void * gate_up, const void * down, const _Float16 * act_f16,
         int tokens, const int * jobs, const ExpertTile * wmma_tiles, int wmma_cap, int tile_n,
         _Float16 * hidden_f16, _Float16 * parts_f16, const float * coefficients, float * output,
-        const inkling_moe_markers * markers, hipStream_t stream) {
+        const inkling_moe_markers * markers, hipStream_t stream,
+        const float * gate_up_scale = nullptr, const float * down_scale = nullptr) {
     if (wmma_cap > 0) {
-        if (tile_n == 64) {
-            expert_wmma_repacked_f16_gate<TileQuant, 64><<<dim3(intermediate / 64, wmma_cap), 128, 0, stream>>>(
-                static_cast<const TileQuant *>(gate_up), act_f16, tokens, jobs, wmma_tiles, hidden_f16);
+        if constexpr (!std::is_same_v<GateQuant, NVFP4Tile16> && !std::is_same_v<GateQuant, Q5KTile16>) {
+            if (tile_n == 64) {
+                expert_wmma_repacked_f16_gate<GateQuant, 64><<<dim3(intermediate / 64, wmma_cap), 128, 0, stream>>>(
+                    static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, wmma_tiles, hidden_f16);
+            } else {
+                expert_wmma_repacked_f16_gate_coop32<GateQuant><<<dim3(intermediate / 32, wmma_cap), 128, 0, stream>>>(
+                    static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, wmma_tiles, hidden_f16, gate_up_scale);
+            }
         } else {
-            expert_wmma_repacked_f16_gate_coop32<TileQuant><<<dim3(intermediate / 32, wmma_cap), 128, 0, stream>>>(
-                static_cast<const TileQuant *>(gate_up), act_f16, tokens, jobs, wmma_tiles, hidden_f16);
+            expert_wmma_repacked_f16_gate_coop32<GateQuant><<<dim3(intermediate / 32, wmma_cap), 128, 0, stream>>>(
+                static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, wmma_tiles, hidden_f16, gate_up_scale);
         }
         if (const int error = hipGetLastError()) return error;
     }
@@ -4901,19 +8421,24 @@ static int repacked_experts_f16(const void * gate_up, const void * down, const _
         if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->gate_up), stream)) return error;
     }
     if (wmma_cap > 0) {
-        if (tile_n == 64) {
-            expert_wmma_repacked_f16_down<TileQuant, 64><<<dim3(width / 128, wmma_cap), 128, 0, stream>>>(
-                static_cast<const TileQuant *>(down), hidden_f16, tokens, jobs, wmma_tiles, parts_f16);
+        if constexpr (!std::is_same_v<DownQuant, NVFP4Tile16> && !std::is_same_v<DownQuant, Q5KTile16>) {
+            if (tile_n == 64) {
+                expert_wmma_repacked_f16_down<DownQuant, 64><<<dim3(width / 128, wmma_cap), 128, 0, stream>>>(
+                    static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, wmma_tiles, parts_f16);
+            } else {
+                expert_wmma_repacked_f16_down_coop32<DownQuant><<<dim3(width / 64, wmma_cap), 128, 0, stream>>>(
+                    static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, wmma_tiles, parts_f16, down_scale);
+            }
         } else {
-            expert_wmma_repacked_f16_down_coop32<TileQuant><<<dim3(width / 64, wmma_cap), 128, 0, stream>>>(
-                static_cast<const TileQuant *>(down), hidden_f16, tokens, jobs, wmma_tiles, parts_f16);
+            expert_wmma_repacked_f16_down_coop32<DownQuant><<<dim3(width / 64, wmma_cap), 128, 0, stream>>>(
+                static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, wmma_tiles, parts_f16, down_scale);
         }
         if (const int error = hipGetLastError()) return error;
     }
     if (markers) {
         if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->down), stream)) return error;
     }
-    reduce_routes_f16<<<dim3(width / 8 / 96, tokens), 96, 0, stream>>>(parts_f16, coefficients, output);
+    if (output) reduce_routes_f16<<<tokens, 288, 0, stream>>>(parts_f16, coefficients, output);
     return hipGetLastError();
 }
 
@@ -4949,7 +8474,7 @@ static int repacked_experts_f16_dual(const void * gate_up, const void * down, co
     if (markers) {
         if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->down), stream)) return error;
     }
-    reduce_routes_f16<<<dim3(width / 8 / 96, tokens), 96, 0, stream>>>(parts_f16, coefficients, output);
+    if (output) reduce_routes_f16<<<tokens, 288, 0, stream>>>(parts_f16, coefficients, output);
     return hipGetLastError();
 }
 
@@ -4974,7 +8499,7 @@ static int repacked_experts_f16_unified(const void * gate_up, const void * down,
     if (markers) {
         if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->down), stream)) return error;
     }
-    reduce_routes_f16<<<dim3(width / 8 / 96, tokens), 96, 0, stream>>>(parts_f16, coefficients, output);
+    if (output) reduce_routes_f16<<<tokens, 288, 0, stream>>>(parts_f16, coefficients, output);
     return hipGetLastError();
 }
 
@@ -5020,25 +8545,371 @@ static int repacked_experts_f16_tri(const void * gate_up, const void * down, con
     if (markers) {
         if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->down), stream)) return error;
     }
-    reduce_routes_f16<<<dim3(width / 8 / 96, tokens), 96, 0, stream>>>(parts_f16, coefficients, output);
+    if (output) reduce_routes_f16<<<tokens, 288, 0, stream>>>(parts_f16, coefficients, output);
     return hipGetLastError();
 }
 
-template<class TileQuant>
+template<class GateQuant, class DownQuant = GateQuant>
 static int repacked_experts_f16_tri_192(const void * gate_up, const void * down, const _Float16 * act_f16,
         int tokens, const int * jobs, const ExpertTile * tiles192, int cap192,
         const ExpertTile * tiles128, int cap128, const ExpertTile * tiles64, int cap64,
         const ExpertTile * tiles32, int cap32,
         _Float16 * hidden_f16, _Float16 * parts_f16, const float * coefficients, float * output,
-        const inkling_moe_markers * markers, hipStream_t stream) {
+        const inkling_moe_markers * markers, hipStream_t stream,
+        const float * gate_up_scale = nullptr, const float * down_scale = nullptr) {
     if (cap192 > 0) {
-        expert_wmma_repacked_f16_gate_coop<TileQuant, 192><<<dim3(intermediate / 64, cap192), 256, 0, stream>>>(
-            static_cast<const TileQuant *>(gate_up), act_f16, tokens, jobs, tiles192, hidden_f16);
+        expert_wmma_repacked_f16_gate_coop<GateQuant, 192><<<dim3(intermediate / 64, cap192), 256, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles192, hidden_f16, gate_up_scale);
         if (const int error = hipGetLastError()) return error;
     }
     if (cap128 > 0) {
+        expert_wmma_repacked_f16_gate_coop<GateQuant, 128><<<dim3(intermediate / 64, cap128), 256, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles128, hidden_f16, gate_up_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap64 > 0) {
+        expert_wmma_repacked_f16_gate_coop<GateQuant, 64><<<dim3(intermediate / 64, cap64), 256, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles64, hidden_f16, gate_up_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap32 > 0) {
+        expert_wmma_repacked_f16_gate_coop32<GateQuant><<<dim3(intermediate / 32, cap32), 128, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles32, hidden_f16, gate_up_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->gate_up), stream)) return error;
+    }
+    if (cap192 > 0) {
+        expert_wmma_repacked_f16_down_coop<DownQuant, 192><<<dim3(width / 128, cap192), 256, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles192, parts_f16, down_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap128 > 0) {
+        expert_wmma_repacked_f16_down_coop<DownQuant, 128><<<dim3(width / 128, cap128), 256, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles128, parts_f16, down_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap64 > 0) {
+        expert_wmma_repacked_f16_down_coop<DownQuant, 64><<<dim3(width / 128, cap64), 256, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles64, parts_f16, down_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap32 > 0) {
+        expert_wmma_repacked_f16_down_coop32<DownQuant><<<dim3(width / 64, cap32), 128, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles32, parts_f16, down_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->down), stream)) return error;
+    }
+    if (output) reduce_routes_f16<<<tokens, 288, 0, stream>>>(parts_f16, coefficients, output);
+    return hipGetLastError();
+}
+
+template<class GateQuant, class DownQuant = GateQuant>
+static int repacked_experts_f16_lpt256(const void * gate_up, const void * down, const _Float16 * act_f16,
+        int tokens, const int * jobs, const ExpertTile * tiles256, int cap256,
+        const ExpertTile * tiles32, int cap32,
+        _Float16 * hidden_f16, _Float16 * parts_f16, const float * coefficients, float * output,
+        const inkling_moe_markers * markers, hipStream_t stream,
+        const float * gate_up_scale = nullptr, const float * down_scale = nullptr) {
+    static const int use_opsel = read_env_int_exp("INKLING_MOE_OPSEL_F16", 0, 0, 1);
+    if (cap256 > 0) {
+        if (use_opsel) {
+            expert_wmma_repacked_f16_gate_coop256<GateQuant, true><<<dim3(intermediate / 64, cap256), 256, 0, stream>>>(
+                static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles256, hidden_f16, gate_up_scale);
+        } else {
+            expert_wmma_repacked_f16_gate_coop256<GateQuant, false><<<dim3(intermediate / 64, cap256), 256, 0, stream>>>(
+                static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles256, hidden_f16, gate_up_scale);
+        }
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap32 > 0) {
+        expert_wmma_repacked_f16_gate_coop32<GateQuant><<<dim3(intermediate / 32, cap32), 128, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles32, hidden_f16, gate_up_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->gate_up), stream)) return error;
+    }
+    if (cap256 > 0) {
+        if (use_opsel) {
+            expert_wmma_repacked_f16_down_coop256<DownQuant, true><<<dim3(width / 128, cap256), 256, 0, stream>>>(
+                static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles256, parts_f16, down_scale);
+        } else {
+            expert_wmma_repacked_f16_down_coop256<DownQuant, false><<<dim3(width / 128, cap256), 256, 0, stream>>>(
+                static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles256, parts_f16, down_scale);
+        }
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap32 > 0) {
+        expert_wmma_repacked_f16_down_coop32<DownQuant><<<dim3(width / 64, cap32), 128, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles32, parts_f16, down_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->down), stream)) return error;
+    }
+    if (output) reduce_routes_f16<<<tokens, 288, 0, stream>>>(parts_f16, coefficients, output);
+    return hipGetLastError();
+}
+
+template<class GateQuant, class DownQuant = GateQuant>
+static int repacked_experts_f16_quad256(const void * gate_up, const void * down, const _Float16 * act_f16,
+        int tokens, const int * jobs,
+        const ExpertTile * tiles256, int cap256, const ExpertTile * tiles192, int cap192,
+        const ExpertTile * tiles128, int cap128, const ExpertTile * tiles64, int cap64,
+        const ExpertTile * tiles32, int cap32,
+        _Float16 * hidden_f16, _Float16 * parts_f16, const float * coefficients, float * output,
+        const inkling_moe_markers * markers, hipStream_t stream,
+        const float * gate_up_scale = nullptr, const float * down_scale = nullptr) {
+    static const int use_opsel = read_env_int_exp("INKLING_MOE_OPSEL_F16", 0, 0, 1);
+    if (cap256 > 0) {
+        if (use_opsel) {
+            expert_wmma_repacked_f16_gate_coop256<GateQuant, true><<<dim3(intermediate / 64, cap256), 256, 0, stream>>>(
+                static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles256, hidden_f16, gate_up_scale);
+        } else {
+            expert_wmma_repacked_f16_gate_coop_clean<GateQuant, 256><<<dim3(intermediate / 64, cap256), 256, 0, stream>>>(
+                static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles256, hidden_f16, gate_up_scale);
+        }
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap192 > 0) {
+        expert_wmma_repacked_f16_gate_coop_clean<GateQuant, 192><<<dim3(intermediate / 64, cap192), 256, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles192, hidden_f16, gate_up_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap128 > 0) {
+        expert_wmma_repacked_f16_gate_coop_clean<GateQuant, 128><<<dim3(intermediate / 64, cap128), 256, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles128, hidden_f16, gate_up_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap64 > 0) {
+        expert_wmma_repacked_f16_gate_m128_n64<GateQuant><<<dim3(intermediate / 128, cap64), 256, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles64, hidden_f16, gate_up_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap32 > 0) {
+        expert_wmma_repacked_f16_gate_coop32<GateQuant><<<dim3(intermediate / 32, cap32), 128, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles32, hidden_f16, gate_up_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->gate_up), stream)) return error;
+    }
+    if (cap256 > 0) {
+        if (use_opsel) {
+            expert_wmma_repacked_f16_down_coop256<DownQuant, true><<<dim3(width / 128, cap256), 256, 0, stream>>>(
+                static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles256, parts_f16, down_scale);
+        } else {
+            expert_wmma_repacked_f16_down_coop_clean<DownQuant, 256><<<dim3(width / 128, cap256), 256, 0, stream>>>(
+                static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles256, parts_f16, down_scale);
+        }
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap192 > 0) {
+        expert_wmma_repacked_f16_down_coop_clean<DownQuant, 192><<<dim3(width / 128, cap192), 256, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles192, parts_f16, down_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap128 > 0) {
+        expert_wmma_repacked_f16_down_coop_clean<DownQuant, 128><<<dim3(width / 128, cap128), 256, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles128, parts_f16, down_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap64 > 0) {
+        expert_wmma_repacked_f16_down_m256_n64<DownQuant><<<dim3(width / 256, cap64), 256, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles64, parts_f16, down_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap32 > 0) {
+        expert_wmma_repacked_f16_down_coop32<DownQuant><<<dim3(width / 64, cap32), 128, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles32, parts_f16, down_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->down), stream)) return error;
+    }
+    if (output) reduce_routes_f16<<<tokens, 288, 0, stream>>>(parts_f16, coefficients, output);
+    return hipGetLastError();
+}
+
+template<class GateQuant, class DownQuant = GateQuant>
+static int repacked_experts_f16_dyn192(const void * gate_up, const void * down, const _Float16 * act_f16,
+        int tokens, const int * jobs, const ExpertTile * tiles192, int cap192,
+        const ExpertTile * tiles32, int cap32, uint32_t * dyn_meta,
+        _Float16 * hidden_f16, _Float16 * parts_f16, const float * coefficients, float * output,
+        const inkling_moe_markers * markers, hipStream_t stream,
+        const float * gate_up_scale = nullptr, const float * down_scale = nullptr) {
+    const uint32_t * exp_off = dyn_meta + 4;
+    // LPT-sorted static 192 (V<=192, 4 blks/WGP, Priv=0!) + do_n2/do_n1/do_n0 + compact 32 tail
+    if (cap192 > 0) {
+        expert_wmma_repacked_f16_gate_coop<GateQuant, 192, true><<<dim3(intermediate / 64, cap192), 256, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles192, hidden_f16, gate_up_scale, exp_off);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap32 > 0) {
+        expert_wmma_repacked_f16_gate_coop32<GateQuant><<<dim3(intermediate / 32, cap32), 128, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles32, hidden_f16, gate_up_scale, exp_off);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->gate_up), stream)) return error;
+    }
+    if (cap192 > 0) {
+        expert_wmma_repacked_f16_down_coop<DownQuant, 192, true><<<dim3(width / 128, cap192), 256, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles192, parts_f16, down_scale, exp_off);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap32 > 0) {
+        expert_wmma_repacked_f16_down_coop32<DownQuant><<<dim3(width / 64, cap32), 128, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles32, parts_f16, down_scale, exp_off);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->down), stream)) return error;
+    }
+    if (output) reduce_routes_f16<<<tokens, 288, 0, stream>>>(parts_f16, coefficients, output);
+    return hipGetLastError();
+}
+
+template<class GateQuant, class DownQuant = GateQuant>
+static int repacked_experts_f16_duo192(const void * gate_up, const void * down, const _Float16 * act_f16,
+        int tokens, const int * jobs, const ExpertTile * tiles192, int cap192,
+        const ExpertTile * tiles32, int cap32,
+        _Float16 * hidden_f16, _Float16 * parts_f16, const float * coefficients, float * output,
+        const inkling_moe_markers * markers, hipStream_t stream,
+        const float * gate_up_scale = nullptr, const float * down_scale = nullptr) {
+    if (cap192 > 0) {
+        expert_wmma_repacked_f16_gate_coop<GateQuant, 192><<<dim3(intermediate / 64, cap192), 256, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles192, hidden_f16, gate_up_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap32 > 0) {
+        expert_wmma_repacked_f16_gate_coop32<GateQuant><<<dim3(intermediate / 32, cap32), 128, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles32, hidden_f16, gate_up_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->gate_up), stream)) return error;
+    }
+    if (cap192 > 0) {
+        expert_wmma_repacked_f16_down_coop<DownQuant, 192><<<dim3(width / 128, cap192), 256, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles192, parts_f16, down_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap32 > 0) {
+        expert_wmma_repacked_f16_down_coop32<DownQuant><<<dim3(width / 64, cap32), 128, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles32, parts_f16, down_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->down), stream)) return error;
+    }
+    if (output) reduce_routes_f16<<<tokens, 288, 0, stream>>>(parts_f16, coefficients, output);
+    return hipGetLastError();
+}
+
+template<class GateQuant, class DownQuant = GateQuant>
+static int repacked_experts_f16_duo(const void * gate_up, const void * down, const _Float16 * act_f16,
+        int tokens, const int * jobs, const ExpertTile * tiles128, int cap128,
+        const ExpertTile * tiles32, int cap32,
+        _Float16 * hidden_f16, _Float16 * parts_f16, const float * coefficients, float * output,
+        const inkling_moe_markers * markers, hipStream_t stream,
+        const float * gate_up_scale = nullptr, const float * down_scale = nullptr) {
+    if (cap128 > 0) {
+        expert_wmma_repacked_f16_gate_coop<GateQuant, 128><<<dim3(intermediate / 64, cap128), 256, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles128, hidden_f16, gate_up_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap32 > 0) {
+        expert_wmma_repacked_f16_gate_coop32<GateQuant><<<dim3(intermediate / 32, cap32), 128, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles32, hidden_f16, gate_up_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->gate_up), stream)) return error;
+    }
+    if (cap128 > 0) {
+        expert_wmma_repacked_f16_down_coop<DownQuant, 128><<<dim3(width / 128, cap128), 256, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles128, parts_f16, down_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap32 > 0) {
+        expert_wmma_repacked_f16_down_coop32<DownQuant><<<dim3(width / 64, cap32), 128, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles32, parts_f16, down_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->down), stream)) return error;
+    }
+    if (output) reduce_routes_f16<<<tokens, 288, 0, stream>>>(parts_f16, coefficients, output);
+    return hipGetLastError();
+}
+
+template<class GateQuant, class DownQuant = GateQuant>
+static int repacked_experts_f16_duo16(const void * gate_up, const void * down, const _Float16 * act_f16,
+        int tokens, const int * jobs, const ExpertTile * tiles128, int cap128,
+        const ExpertTile * tiles32, int cap32, const ExpertTile * tiles16, int cap16,
+        _Float16 * hidden_f16, _Float16 * parts_f16, const float * coefficients, float * output,
+        const inkling_moe_markers * markers, hipStream_t stream,
+        const float * gate_up_scale = nullptr, const float * down_scale = nullptr) {
+    if (cap128 > 0) {
+        expert_wmma_repacked_f16_gate_coop<GateQuant, 128><<<dim3(intermediate / 64, cap128), 256, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles128, hidden_f16, gate_up_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap32 > 0) {
+        expert_wmma_repacked_f16_gate_coop32<GateQuant><<<dim3(intermediate / 32, cap32), 128, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles32, hidden_f16, gate_up_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap16 > 0) {
+        expert_wmma_repacked_f16_gate_coop16<GateQuant><<<dim3(intermediate / 64, cap16), 128, 0, stream>>>(
+            static_cast<const GateQuant *>(gate_up), act_f16, tokens, jobs, tiles16, hidden_f16, gate_up_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->gate_up), stream)) return error;
+    }
+    if (cap128 > 0) {
+        expert_wmma_repacked_f16_down_coop<DownQuant, 128><<<dim3(width / 128, cap128), 256, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles128, parts_f16, down_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap32 > 0) {
+        expert_wmma_repacked_f16_down_coop32<DownQuant><<<dim3(width / 64, cap32), 128, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles32, parts_f16, down_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap16 > 0) {
+        expert_wmma_repacked_f16_down_coop16<DownQuant><<<dim3(width / 128, cap16), 128, 0, stream>>>(
+            static_cast<const DownQuant *>(down), hidden_f16, tokens, jobs, tiles16, parts_f16, down_scale);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->down), stream)) return error;
+    }
+    if (output) reduce_routes_f16<<<tokens, 288, 0, stream>>>(parts_f16, coefficients, output);
+    return hipGetLastError();
+}
+
+template<class TileQuant>
+static int repacked_experts_f16_quad(const void * gate_up, const void * down, const _Float16 * act_f16,
+        int tokens, const int * jobs, const ExpertTile * tiles128, int cap128,
+        const ExpertTile * tiles96, int cap96, const ExpertTile * tiles64, int cap64,
+        const ExpertTile * tiles32, int cap32,
+        _Float16 * hidden_f16, _Float16 * parts_f16, const float * coefficients, float * output,
+        const inkling_moe_markers * markers, hipStream_t stream) {
+    if (cap128 > 0) {
         expert_wmma_repacked_f16_gate_coop<TileQuant, 128><<<dim3(intermediate / 64, cap128), 256, 0, stream>>>(
             static_cast<const TileQuant *>(gate_up), act_f16, tokens, jobs, tiles128, hidden_f16);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap96 > 0) {
+        expert_wmma_repacked_f16_gate_coop96<TileQuant><<<dim3(intermediate / 64, cap96), 256, 0, stream>>>(
+            static_cast<const TileQuant *>(gate_up), act_f16, tokens, jobs, tiles96, hidden_f16);
         if (const int error = hipGetLastError()) return error;
     }
     if (cap64 > 0) {
@@ -5054,14 +8925,14 @@ static int repacked_experts_f16_tri_192(const void * gate_up, const void * down,
     if (markers) {
         if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->gate_up), stream)) return error;
     }
-    if (cap192 > 0) {
-        expert_wmma_repacked_f16_down_coop<TileQuant, 192><<<dim3(width / 128, cap192), 256, 0, stream>>>(
-            static_cast<const TileQuant *>(down), hidden_f16, tokens, jobs, tiles192, parts_f16);
-        if (const int error = hipGetLastError()) return error;
-    }
     if (cap128 > 0) {
         expert_wmma_repacked_f16_down_coop<TileQuant, 128><<<dim3(width / 128, cap128), 256, 0, stream>>>(
             static_cast<const TileQuant *>(down), hidden_f16, tokens, jobs, tiles128, parts_f16);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap96 > 0) {
+        expert_wmma_repacked_f16_down_coop96<TileQuant><<<dim3(width / 128, cap96), 256, 0, stream>>>(
+            static_cast<const TileQuant *>(down), hidden_f16, tokens, jobs, tiles96, parts_f16);
         if (const int error = hipGetLastError()) return error;
     }
     if (cap64 > 0) {
@@ -5077,18 +8948,54 @@ static int repacked_experts_f16_tri_192(const void * gate_up, const void * down,
     if (markers) {
         if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->down), stream)) return error;
     }
-    reduce_routes_f16<<<dim3(width / 8 / 96, tokens), 96, 0, stream>>>(parts_f16, coefficients, output);
+    if (output) reduce_routes_f16<<<tokens, 288, 0, stream>>>(parts_f16, coefficients, output);
     return hipGetLastError();
 }
 
 template<class TileQuant>
-static int repacked_experts_f16_duo(const void * gate_up, const void * down, const _Float16 * act_f16,
+static int repacked_experts_f16_64_32(const void * gate_up, const void * down, const _Float16 * act_f16,
+        int tokens, const int * jobs, const ExpertTile * tiles64, int cap64,
+        const ExpertTile * tiles32, int cap32,
+        _Float16 * hidden_f16, _Float16 * parts_f16, const float * coefficients, float * output,
+        const inkling_moe_markers * markers, hipStream_t stream) {
+    if (cap64 > 0) {
+        expert_wmma_repacked_f16_gate_coop<TileQuant, 64><<<dim3(intermediate / 64, cap64), 256, 0, stream>>>(
+            static_cast<const TileQuant *>(gate_up), act_f16, tokens, jobs, tiles64, hidden_f16);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap32 > 0) {
+        expert_wmma_repacked_f16_gate_coop32<TileQuant><<<dim3(intermediate / 32, cap32), 128, 0, stream>>>(
+            static_cast<const TileQuant *>(gate_up), act_f16, tokens, jobs, tiles32, hidden_f16);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->gate_up), stream)) return error;
+    }
+    if (cap64 > 0) {
+        expert_wmma_repacked_f16_down_coop<TileQuant, 64><<<dim3(width / 128, cap64), 256, 0, stream>>>(
+            static_cast<const TileQuant *>(down), hidden_f16, tokens, jobs, tiles64, parts_f16);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (cap32 > 0) {
+        expert_wmma_repacked_f16_down_coop32<TileQuant><<<dim3(width / 64, cap32), 128, 0, stream>>>(
+            static_cast<const TileQuant *>(down), hidden_f16, tokens, jobs, tiles32, parts_f16);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->down), stream)) return error;
+    }
+    if (output) reduce_routes_f16<<<tokens, 288, 0, stream>>>(parts_f16, coefficients, output);
+    return hipGetLastError();
+}
+
+template<class TileQuant>
+static int repacked_experts_f16_m128_duo(const void * gate_up, const void * down, const _Float16 * act_f16,
         int tokens, const int * jobs, const ExpertTile * tiles128, int cap128,
         const ExpertTile * tiles32, int cap32,
         _Float16 * hidden_f16, _Float16 * parts_f16, const float * coefficients, float * output,
         const inkling_moe_markers * markers, hipStream_t stream) {
     if (cap128 > 0) {
-        expert_wmma_repacked_f16_gate_coop<TileQuant, 128><<<dim3(intermediate / 64, cap128), 256, 0, stream>>>(
+        expert_wmma_repacked_f16_gate_m128_coop<TileQuant><<<dim3(intermediate / 128, cap128), 256, 0, stream>>>(
             static_cast<const TileQuant *>(gate_up), act_f16, tokens, jobs, tiles128, hidden_f16);
         if (const int error = hipGetLastError()) return error;
     }
@@ -5101,7 +9008,7 @@ static int repacked_experts_f16_duo(const void * gate_up, const void * down, con
         if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->gate_up), stream)) return error;
     }
     if (cap128 > 0) {
-        expert_wmma_repacked_f16_down_coop<TileQuant, 128><<<dim3(width / 128, cap128), 256, 0, stream>>>(
+        expert_wmma_repacked_f16_down_w4x2_coop<TileQuant><<<dim3(width / 128, cap128), 256, 0, stream>>>(
             static_cast<const TileQuant *>(down), hidden_f16, tokens, jobs, tiles128, parts_f16);
         if (const int error = hipGetLastError()) return error;
     }
@@ -5113,7 +9020,32 @@ static int repacked_experts_f16_duo(const void * gate_up, const void * down, con
     if (markers) {
         if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->down), stream)) return error;
     }
-    reduce_routes_f16<<<dim3(width / 8 / 96, tokens), 96, 0, stream>>>(parts_f16, coefficients, output);
+    if (output) reduce_routes_f16<<<tokens, 288, 0, stream>>>(parts_f16, coefficients, output);
+    return hipGetLastError();
+}
+
+template<class TileQuant>
+static int repacked_experts_f16_m128_unified(const void * gate_up, const void * down, const _Float16 * act_f16,
+        int tokens, const int * jobs, const ExpertTile * tiles, int cap,
+        _Float16 * hidden_f16, _Float16 * parts_f16, const float * coefficients, float * output,
+        const inkling_moe_markers * markers, hipStream_t stream) {
+    if (cap > 0) {
+        expert_wmma_repacked_f16_gate_m128_coop<TileQuant><<<dim3(intermediate / 128, cap), 256, 0, stream>>>(
+            static_cast<const TileQuant *>(gate_up), act_f16, tokens, jobs, tiles, hidden_f16);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->gate_up), stream)) return error;
+    }
+    if (cap > 0) {
+        expert_wmma_repacked_f16_down_w4x2_coop<TileQuant><<<dim3(width / 128, cap), 256, 0, stream>>>(
+            static_cast<const TileQuant *>(down), hidden_f16, tokens, jobs, tiles, parts_f16);
+        if (const int error = hipGetLastError()) return error;
+    }
+    if (markers) {
+        if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->down), stream)) return error;
+    }
+    if (output) reduce_routes_f16<<<tokens, 288, 0, stream>>>(parts_f16, coefficients, output);
     return hipGetLastError();
 }
 
@@ -5123,8 +9055,12 @@ static int launch_wide_routing(int tokens, const float * input, const void * rou
     if (tokens > 16 && has_wmma_tiles) {
         if (input_f16) {
             if (router_f16 && tokens >= 128) {
-                router_logits_wmma_f16_64x64<_Float16><<<dim3(expert_count / 64, (tokens + 63) / 64), 128, 0, stream>>>(
-                    static_cast<const _Float16 *>(router), input_f16, tokens, logits);
+                router_logits_wmma_f16_32x32<<<dim3(expert_count / 32, (tokens + 31) / 32), 128, 0, stream>>>(
+                    static_cast<const _Float16 *>(router), input_f16, tokens, logits, sizes);
+                if (const int error = hipGetLastError()) return error;
+                router_wide_scatter<<<(tokens + 3) / 4, 128, 0, stream>>>(
+                    logits, bias, tokens, ids, coefficients, jobs, sizes);
+                return hipGetLastError();
             } else if (router_f16) {
                 router_logits_wmma_f16<_Float16><<<dim3(expert_count / 32, (tokens + 15) / 16), 64, 0, stream>>>(
                     static_cast<const _Float16 *>(router), input_f16, tokens, logits);
@@ -5198,7 +9134,7 @@ static int route_wide_work(int tokens, const float * input, const void * router,
 
 extern "C" INKLING_EXPORT int inkling_repack_experts(
         int quant, const void * src, void * dst, int experts, int rows, int cols, void * opaque_stream) {
-    if ((quant != 8 && quant != 20) || !src || !dst || experts < 1 || rows < 1 || cols < 32 || (cols % 32) != 0) {
+    if ((quant != 8 && quant != 20 && quant != 40 && quant != 13) || !src || !dst || experts < 1 || rows < 1 || cols < 32 || (cols % 32) != 0) {
         return int(hipErrorInvalidValue);
     }
     const auto stream = static_cast<hipStream_t>(opaque_stream);
@@ -5209,9 +9145,17 @@ extern "C" INKLING_EXPORT int inkling_repack_experts(
     if (quant == 8) {
         repack_q8_expert_tiles<<<grid, blk, 0, stream>>>(
             static_cast<const Q8 *>(src), static_cast<Q8Tile16 *>(dst), rows, k_blocks, m_tiles);
-    } else {
+    } else if (quant == 20) {
         repack_iq4_expert_tiles<<<grid, blk, 0, stream>>>(
             static_cast<const IQ4NL *>(src), static_cast<IQ4Tile16 *>(dst), rows, k_blocks, m_tiles);
+    } else if (quant == 40) {
+        if ((cols % 64) != 0) return int(hipErrorInvalidValue);
+        repack_nvfp4_expert_tiles<<<grid, blk, 0, stream>>>(
+            static_cast<const NVFP4 *>(src), static_cast<NVFP4Tile16 *>(dst), rows, k_blocks, m_tiles);
+    } else {
+        if ((cols % 256) != 0) return int(hipErrorInvalidValue);
+        repack_q5k_expert_tiles<<<grid, blk, 0, stream>>>(
+            static_cast<const Q5K *>(src), static_cast<Q5KTile16 *>(dst), rows, k_blocks, m_tiles);
     }
     return int(hipGetLastError());
 }
@@ -5774,7 +9718,7 @@ static int inkling_moe_wide_impl(int quant, int tokens, const void * gate_up, co
         int32_t * ids, int32_t * jobs, int32_t * sizes, float * hidden, float * parts, float * coefficients,
         float * output, inkling_expert_group * simd_groups, inkling_expert_tile * wmma_tiles,
         const inkling_moe_markers * markers, void * opaque) {
-    if ((quant != 8 && quant != 20 && quant != 108 && quant != 120) || tokens < 1 || tokens > 2048 || !gate_up ||
+    if ((quant != 8 && quant != 20 && quant != 108 && quant != 120) || tokens < 1 || tokens > 4096 || !gate_up ||
             !down || !input || !router || !bias || !logits || !ids || !jobs || !sizes || !hidden || !parts ||
             !coefficients || !output || !simd_groups) {
         return hipErrorInvalidValue;
@@ -5829,18 +9773,20 @@ int inkling_moe_wide(int quant, int tokens, const void * gate_up, const void * d
         sizes, hidden, parts, coefficients, output, simd_groups, wmma_tiles, markers, opaque);
 }
 
-int inkling_moe_wide_f16_ex(int quant, int tokens, const void * gate_up, const void * down, const float * input,
+static int inkling_moe_wide_f16_core(int quant, int tokens, const void * gate_up, const void * down, const float * input,
         void * act_f16, int act_f16_ready, const void * router, int router_f16, const float * bias,
         float * logits, int32_t * ids, int32_t * jobs, int32_t * sizes, float * hidden, float * parts,
         float * coefficients, float * output, inkling_expert_group * simd_groups,
-        inkling_expert_tile * wmma_tiles, const inkling_moe_markers * markers, void * opaque) {
-    if ((quant != 8 && quant != 20 && quant != 108 && quant != 120) || tokens < 1 || tokens > 2048 || !gate_up ||
+        inkling_expert_tile * wmma_tiles, const inkling_moe_markers * markers, void * opaque,
+        const float * gate_up_scale = nullptr, const float * down_scale = nullptr) {
+    if ((quant != 8 && quant != 20 && quant != 108 && quant != 113 && quant != 114 && quant != 120 && quant != 140) || tokens < 1 || tokens > 4096 || !gate_up ||
             !down || !input || !router || !bias || !logits || !ids || !jobs || !sizes || !hidden || !parts ||
-            !coefficients || !output || !simd_groups) {
+            !coefficients || !simd_groups) {
         return hipErrorInvalidValue;
     }
     const bool repacked = quant >= 100;
-    if (!repacked || !wmma_tiles || tokens <= 32 || !act_f16) {
+    if (!repacked || !wmma_tiles || (tokens <= 32 && quant != 140 && quant != 113 && quant != 114) || !act_f16) {
+        if (!output) return hipErrorInvalidValue;
         return inkling_moe_wide_impl(quant, tokens, gate_up, down, input, router, router_f16,
             bias, logits, ids, jobs, sizes, hidden, parts, coefficients, output, simd_groups, wmma_tiles, markers, opaque);
     }
@@ -5852,12 +9798,401 @@ int inkling_moe_wide_f16_ex(int quant, int tokens, const void * gate_up, const v
     }
     _Float16 * hidden_f16 = reinterpret_cast<_Float16 *>(hidden);
     _Float16 * parts_f16 = reinterpret_cast<_Float16 *>(parts);
-    if (tokens > 256) {
+    static const int unified_min = read_env_int_exp("INKLING_MOE_UNIFIED_MIN", 4097, 64, 8192);
+    if (tokens >= unified_min && (quant == 120 || quant == 108)) {
         if (const int error = launch_wide_routing(tokens, input, router, router_f16, bias, logits, ids, jobs, sizes,
                 coefficients, true, f16, stream)) {
             return error;
         }
-        const int cap128 = std::min(256, (tokens * routes) / 64 + 32);
+        const int cap = (tokens * routes) / 128 + expert_count;
+        build_expert_work_unified<<<1, expert_count, 0, stream>>>(tokens, jobs, sizes, wmma_tiles, cap);
+        if (const int error = hipGetLastError()) return error;
+        if (markers) {
+            if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->routed), stream)) return error;
+        }
+        if (quant == 120) {
+            return repacked_experts_f16_unified<IQ4Tile16>(gate_up, down, f16, tokens, jobs,
+                wmma_tiles, cap, hidden_f16, parts_f16, coefficients, output, markers, stream);
+        }
+        return repacked_experts_f16_unified<Q8Tile16>(gate_up, down, f16, tokens, jobs,
+            wmma_tiles, cap, hidden_f16, parts_f16, coefficients, output, markers, stream);
+    }
+    static const int duo_min = read_env_int_exp("INKLING_MOE_DUO_MIN", 256, 64, 4096);
+    if (tokens >= duo_min) {
+        if (const int error = launch_wide_routing(tokens, input, router, router_f16, bias, logits, ids, jobs, sizes,
+                coefficients, true, f16, stream)) {
+            return error;
+        }
+        static const int moe_mode = read_env_int_exp("INKLING_MOE_MODE", 2, 0, 8);
+        if (moe_mode == 7) {
+            const int cap128 = (tokens * routes) / 128 + expert_count;
+            const int cap32 = expert_count;
+            inkling_expert_tile * tiles32 = wmma_tiles + cap128;
+            build_expert_work_duo<<<1, expert_count, 0, stream>>>(
+                tokens, jobs, sizes, wmma_tiles, cap128, tiles32, cap32);
+            if (const int error = hipGetLastError()) return error;
+            if (markers) {
+                if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->routed), stream)) return error;
+            }
+            if (quant == 120) {
+                return repacked_experts_f16_m128_duo<IQ4Tile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap128, tiles32, cap32, hidden_f16, parts_f16, coefficients, output, markers, stream);
+            }
+            return repacked_experts_f16_m128_duo<Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                wmma_tiles, cap128, tiles32, cap32, hidden_f16, parts_f16, coefficients, output, markers, stream);
+        }
+        if (moe_mode == 8) {
+            const int cap = (tokens * routes) / 128 + expert_count;
+            build_expert_work_unified<<<1, expert_count, 0, stream>>>(tokens, jobs, sizes, wmma_tiles, cap);
+            if (const int error = hipGetLastError()) return error;
+            if (markers) {
+                if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->routed), stream)) return error;
+            }
+            if (quant == 120) {
+                return repacked_experts_f16_m128_unified<IQ4Tile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap, hidden_f16, parts_f16, coefficients, output, markers, stream);
+            }
+            return repacked_experts_f16_m128_unified<Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                wmma_tiles, cap, hidden_f16, parts_f16, coefficients, output, markers, stream);
+        }
+        if (moe_mode == 5) {
+            const int cap64 = std::min(512, (tokens * routes) / 64 + expert_count);
+            const int cap32 = expert_count;
+            inkling_expert_tile * tiles32 = wmma_tiles + cap64;
+            build_expert_work_64_32<<<1, expert_count, 0, stream>>>(
+                tokens, jobs, sizes, wmma_tiles, cap64, tiles32, cap32);
+            if (const int error = hipGetLastError()) return error;
+            if (markers) {
+                if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->routed), stream)) return error;
+            }
+            if (quant == 120) {
+                return repacked_experts_f16_64_32<IQ4Tile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap64, tiles32, cap32, hidden_f16, parts_f16, coefficients, output, markers, stream);
+            }
+            return repacked_experts_f16_64_32<Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                wmma_tiles, cap64, tiles32, cap32, hidden_f16, parts_f16, coefficients, output, markers, stream);
+        }
+        if (moe_mode == 6) {
+            const int cap128 = std::min(512, (tokens * routes) / 97 + expert_count);
+            const int cap64 = expert_count;
+            const int cap32 = expert_count;
+            inkling_expert_tile * tiles64 = wmma_tiles + cap128;
+            inkling_expert_tile * tiles32 = tiles64 + cap64;
+            build_expert_work_tri_split96<<<1, expert_count, 0, stream>>>(
+                tokens, jobs, sizes, wmma_tiles, cap128, tiles64, cap64, tiles32, cap32);
+            if (const int error = hipGetLastError()) return error;
+            if (markers) {
+                if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->routed), stream)) return error;
+            }
+            if (quant == 120) {
+                return repacked_experts_f16_tri<IQ4Tile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap128, tiles64, cap64, tiles32, cap32, hidden_f16, parts_f16,
+                    coefficients, output, markers, stream);
+            }
+            return repacked_experts_f16_tri<Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                wmma_tiles, cap128, tiles64, cap64, tiles32, cap32, hidden_f16, parts_f16,
+                coefficients, output, markers, stream);
+        }
+        if (moe_mode == 4) {
+            const int cap128 = std::min(512, (tokens * routes) / 97 + expert_count);
+            const int cap96 = expert_count;
+            const int cap64 = expert_count;
+            const int cap32 = expert_count;
+            inkling_expert_tile * tiles96 = wmma_tiles + cap128;
+            inkling_expert_tile * tiles64 = tiles96 + cap96;
+            inkling_expert_tile * tiles32 = tiles64 + cap64;
+            build_expert_work_quad<<<1, expert_count, 0, stream>>>(
+                tokens, jobs, sizes, wmma_tiles, cap128, tiles96, cap96, tiles64, cap64, tiles32, cap32);
+            if (const int error = hipGetLastError()) return error;
+            if (markers) {
+                if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->routed), stream)) return error;
+            }
+            if (quant == 120) {
+                return repacked_experts_f16_quad<IQ4Tile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap128, tiles96, cap96, tiles64, cap64, tiles32, cap32,
+                    hidden_f16, parts_f16, coefficients, output, markers, stream);
+            }
+            return repacked_experts_f16_quad<Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                wmma_tiles, cap128, tiles96, cap96, tiles64, cap64, tiles32, cap32,
+                hidden_f16, parts_f16, coefficients, output, markers, stream);
+        }
+        if (moe_mode == 1) {
+            const int cap128 = std::min(512, (tokens * routes) / 65 + 1);
+            const int cap64 = expert_count;
+            inkling_expert_tile * tiles64 = wmma_tiles + cap128;
+            build_expert_work_dual<<<1, expert_count, 0, stream>>>(
+                tokens, jobs, sizes, wmma_tiles, cap128, tiles64, cap64);
+            if (const int error = hipGetLastError()) return error;
+            if (markers) {
+                if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->routed), stream)) return error;
+            }
+            if (quant == 120) {
+                return repacked_experts_f16_dual<IQ4Tile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap128, tiles64, cap64, hidden_f16, parts_f16,
+                    coefficients, output, markers, stream);
+            }
+            return repacked_experts_f16_dual<Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                wmma_tiles, cap128, tiles64, cap64, hidden_f16, parts_f16,
+                coefficients, output, markers, stream);
+        }
+        if (moe_mode == 2) {
+            static const int use_coop16 = read_env_int_exp("INKLING_MOE_COOP16", 1, 0, 1);
+            if (use_coop16 && tokens <= 256) {
+                const int cap128 = std::min(512, (tokens * routes) / 33 + 1);
+                const int cap32 = expert_count;
+                const int cap16 = expert_count;
+                inkling_expert_tile * tiles32 = wmma_tiles + cap128;
+                inkling_expert_tile * tiles16 = tiles32 + cap32;
+                build_expert_work_duo16<<<1, expert_count, 0, stream>>>(
+                    tokens, jobs, sizes, wmma_tiles, cap128, tiles32, cap32, tiles16, cap16);
+                if (const int error = hipGetLastError()) return error;
+                if (markers) {
+                    if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->routed), stream)) return error;
+                }
+                if (quant == 140) {
+                    return repacked_experts_f16_duo16<NVFP4Tile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap128, tiles32, cap32, tiles16, cap16, hidden_f16, parts_f16,
+                        coefficients, output, markers, stream, gate_up_scale, down_scale);
+                }
+                if (quant == 114) {
+                    return repacked_experts_f16_duo16<Q5KTile16, Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap128, tiles32, cap32, tiles16, cap16, hidden_f16, parts_f16,
+                        coefficients, output, markers, stream);
+                }
+                if (quant == 113) {
+                    return repacked_experts_f16_duo16<Q5KTile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap128, tiles32, cap32, tiles16, cap16, hidden_f16, parts_f16,
+                        coefficients, output, markers, stream);
+                }
+                if (quant == 120) {
+                    return repacked_experts_f16_duo16<IQ4Tile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap128, tiles32, cap32, tiles16, cap16, hidden_f16, parts_f16,
+                        coefficients, output, markers, stream);
+                }
+                return repacked_experts_f16_duo16<Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap128, tiles32, cap32, tiles16, cap16, hidden_f16, parts_f16,
+                    coefficients, output, markers, stream);
+            }
+            static const int quad256_min = read_env_int_exp("INKLING_MOE_QUAD256_MIN", 16384, 64, 16384);
+            if (tokens >= quad256_min) {
+                const int cap256 = (tokens * routes) / 193 + 1;
+                const int cap192 = expert_count;
+                const int cap128 = expert_count;
+                const int cap64  = expert_count;
+                const int cap32  = expert_count;
+                inkling_expert_tile * tiles192 = wmma_tiles + cap256;
+                inkling_expert_tile * tiles128 = tiles192 + cap192;
+                inkling_expert_tile * tiles64  = tiles128 + cap128;
+                inkling_expert_tile * tiles32  = tiles64  + cap64;
+                build_expert_work_quad256<<<1, expert_count, 0, stream>>>(
+                    tokens, jobs, sizes, wmma_tiles, cap256, tiles192, cap192,
+                    tiles128, cap128, tiles64, cap64, tiles32, cap32);
+                if (const int error = hipGetLastError()) return error;
+                if (markers) {
+                    if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->routed), stream)) return error;
+                }
+                if (quant == 140) {
+                    return repacked_experts_f16_quad256<NVFP4Tile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap256, tiles192, cap192, tiles128, cap128, tiles64, cap64, tiles32, cap32,
+                        hidden_f16, parts_f16, coefficients, output, markers, stream, gate_up_scale, down_scale);
+                }
+                if (quant == 114) {
+                    return repacked_experts_f16_quad256<Q5KTile16, Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap256, tiles192, cap192, tiles128, cap128, tiles64, cap64, tiles32, cap32,
+                        hidden_f16, parts_f16, coefficients, output, markers, stream);
+                }
+                if (quant == 113) {
+                    return repacked_experts_f16_quad256<Q5KTile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap256, tiles192, cap192, tiles128, cap128, tiles64, cap64, tiles32, cap32,
+                        hidden_f16, parts_f16, coefficients, output, markers, stream);
+                }
+                if (quant == 120) {
+                    return repacked_experts_f16_quad256<IQ4Tile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap256, tiles192, cap192, tiles128, cap128, tiles64, cap64, tiles32, cap32,
+                        hidden_f16, parts_f16, coefficients, output, markers, stream);
+                }
+                return repacked_experts_f16_quad256<Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap256, tiles192, cap192, tiles128, cap128, tiles64, cap64, tiles32, cap32,
+                    hidden_f16, parts_f16, coefficients, output, markers, stream);
+            }
+            static const int lpt256_min = read_env_int_exp("INKLING_MOE_LPT256_MIN", 16384, 64, 16384);
+            if (tokens >= lpt256_min) {
+                const int cap256 = (tokens * routes) / 256 + expert_count;
+                const int cap32 = expert_count;
+                inkling_expert_tile * tiles32 = wmma_tiles + cap256;
+                build_expert_work_lpt256<<<1, expert_count, 0, stream>>>(
+                    tokens, jobs, sizes, wmma_tiles, cap256, tiles32, cap32);
+                if (const int error = hipGetLastError()) return error;
+                if (markers) {
+                    if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->routed), stream)) return error;
+                }
+                if (quant == 140) {
+                    return repacked_experts_f16_lpt256<NVFP4Tile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap256, tiles32, cap32, hidden_f16, parts_f16,
+                        coefficients, output, markers, stream, gate_up_scale, down_scale);
+                }
+                if (quant == 114) {
+                    return repacked_experts_f16_lpt256<Q5KTile16, Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap256, tiles32, cap32, hidden_f16, parts_f16,
+                        coefficients, output, markers, stream);
+                }
+                if (quant == 113) {
+                    return repacked_experts_f16_lpt256<Q5KTile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap256, tiles32, cap32, hidden_f16, parts_f16,
+                        coefficients, output, markers, stream);
+                }
+                if (quant == 120) {
+                    return repacked_experts_f16_lpt256<IQ4Tile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap256, tiles32, cap32, hidden_f16, parts_f16,
+                        coefficients, output, markers, stream);
+                }
+                return repacked_experts_f16_lpt256<Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap256, tiles32, cap32, hidden_f16, parts_f16,
+                    coefficients, output, markers, stream);
+            }
+            static const int dyn192_min = read_env_int_exp("INKLING_MOE_DYN192_MIN", 1024, 64, 16384);
+            if (tokens >= dyn192_min) {
+                const int cap192 = (tokens * routes) / 192 + expert_count;
+                const int cap32 = expert_count;
+                inkling_expert_tile * tiles32 = wmma_tiles + cap192;
+                uint32_t * dyn_meta = reinterpret_cast<uint32_t *>(tiles32 + cap32 + 4);
+                build_expert_work_dyn192<<<1, expert_count, 0, stream>>>(
+                    tokens, jobs, sizes, wmma_tiles, cap192, tiles32, cap32, dyn_meta);
+                if (const int error = hipGetLastError()) return error;
+                if (markers) {
+                    if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->routed), stream)) return error;
+                }
+                if (quant == 140) {
+                    return repacked_experts_f16_dyn192<NVFP4Tile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap192, tiles32, cap32, dyn_meta, hidden_f16, parts_f16,
+                        coefficients, output, markers, stream, gate_up_scale, down_scale);
+                }
+                if (quant == 114) {
+                    return repacked_experts_f16_dyn192<Q5KTile16, Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap192, tiles32, cap32, dyn_meta, hidden_f16, parts_f16,
+                        coefficients, output, markers, stream);
+                }
+                if (quant == 113) {
+                    return repacked_experts_f16_dyn192<Q5KTile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap192, tiles32, cap32, dyn_meta, hidden_f16, parts_f16,
+                        coefficients, output, markers, stream);
+                }
+                if (quant == 120) {
+                    return repacked_experts_f16_dyn192<IQ4Tile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap192, tiles32, cap32, dyn_meta, hidden_f16, parts_f16,
+                        coefficients, output, markers, stream);
+                }
+                return repacked_experts_f16_dyn192<Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap192, tiles32, cap32, dyn_meta, hidden_f16, parts_f16,
+                    coefficients, output, markers, stream);
+            }
+            static const int duo192_min = read_env_int_exp("INKLING_MOE_DUO192_MIN", 16384, 64, 16384);
+            if (tokens >= duo192_min) {
+                const int cap192 = (tokens * routes) / 192 + expert_count;
+                const int cap32 = expert_count;
+                inkling_expert_tile * tiles32 = wmma_tiles + cap192;
+                build_expert_work_duo192<<<1, expert_count, 0, stream>>>(
+                    tokens, jobs, sizes, wmma_tiles, cap192, tiles32, cap32);
+                if (const int error = hipGetLastError()) return error;
+                if (markers) {
+                    if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->routed), stream)) return error;
+                }
+                if (quant == 140) {
+                    return repacked_experts_f16_duo192<NVFP4Tile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap192, tiles32, cap32, hidden_f16, parts_f16,
+                        coefficients, output, markers, stream, gate_up_scale, down_scale);
+                }
+                if (quant == 114) {
+                    return repacked_experts_f16_duo192<Q5KTile16, Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap192, tiles32, cap32, hidden_f16, parts_f16,
+                        coefficients, output, markers, stream);
+                }
+                if (quant == 113) {
+                    return repacked_experts_f16_duo192<Q5KTile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap192, tiles32, cap32, hidden_f16, parts_f16,
+                        coefficients, output, markers, stream);
+                }
+                if (quant == 120) {
+                    return repacked_experts_f16_duo192<IQ4Tile16>(gate_up, down, f16, tokens, jobs,
+                        wmma_tiles, cap192, tiles32, cap32, hidden_f16, parts_f16,
+                        coefficients, output, markers, stream);
+                }
+                return repacked_experts_f16_duo192<Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap192, tiles32, cap32, hidden_f16, parts_f16,
+                    coefficients, output, markers, stream);
+            }
+            const int cap128 = (tokens * routes) / 128 + expert_count;
+            const int cap32 = expert_count;
+            inkling_expert_tile * tiles32 = wmma_tiles + cap128;
+            build_expert_work_duo<<<1, expert_count, 0, stream>>>(
+                tokens, jobs, sizes, wmma_tiles, cap128, tiles32, cap32);
+            if (const int error = hipGetLastError()) return error;
+            if (markers) {
+                if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->routed), stream)) return error;
+            }
+            if (quant == 140) {
+                return repacked_experts_f16_duo<NVFP4Tile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap128, tiles32, cap32, hidden_f16, parts_f16,
+                    coefficients, output, markers, stream, gate_up_scale, down_scale);
+            }
+            if (quant == 114) {
+                return repacked_experts_f16_duo<Q5KTile16, Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap128, tiles32, cap32, hidden_f16, parts_f16,
+                    coefficients, output, markers, stream);
+            }
+            if (quant == 113) {
+                return repacked_experts_f16_duo<Q5KTile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap128, tiles32, cap32, hidden_f16, parts_f16,
+                    coefficients, output, markers, stream);
+            }
+            if (quant == 120) {
+                return repacked_experts_f16_duo<IQ4Tile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap128, tiles32, cap32, hidden_f16, parts_f16,
+                    coefficients, output, markers, stream);
+            }
+            return repacked_experts_f16_duo<Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                wmma_tiles, cap128, tiles32, cap32, hidden_f16, parts_f16,
+                coefficients, output, markers, stream);
+        }
+        if (moe_mode == 3) {
+            const int cap192 = (tokens * routes) / 192 + expert_count;
+            const int cap128 = expert_count;
+            const int cap64 = expert_count;
+            const int cap32 = expert_count;
+            inkling_expert_tile * tiles128 = wmma_tiles + cap192;
+            inkling_expert_tile * tiles64 = tiles128 + cap128;
+            inkling_expert_tile * tiles32 = tiles64 + cap64;
+            build_expert_work_tri_192<<<1, expert_count, 0, stream>>>(
+                tokens, jobs, sizes, wmma_tiles, cap192, tiles128, cap128, tiles64, cap64, tiles32, cap32);
+            if (const int error = hipGetLastError()) return error;
+            if (markers) {
+                if (const int error = hipEventRecord(static_cast<hipEvent_t>(markers->routed), stream)) return error;
+            }
+            if (quant == 140) {
+                return repacked_experts_f16_tri_192<NVFP4Tile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap192, tiles128, cap128, tiles64, cap64, tiles32, cap32,
+                    hidden_f16, parts_f16, coefficients, output, markers, stream, gate_up_scale, down_scale);
+            }
+            if (quant == 114) {
+                return repacked_experts_f16_tri_192<Q5KTile16, Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap192, tiles128, cap128, tiles64, cap64, tiles32, cap32,
+                    hidden_f16, parts_f16, coefficients, output, markers, stream);
+            }
+            if (quant == 113) {
+                return repacked_experts_f16_tri_192<Q5KTile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap192, tiles128, cap128, tiles64, cap64, tiles32, cap32,
+                    hidden_f16, parts_f16, coefficients, output, markers, stream);
+            }
+            if (quant == 120) {
+                return repacked_experts_f16_tri_192<IQ4Tile16>(gate_up, down, f16, tokens, jobs,
+                    wmma_tiles, cap192, tiles128, cap128, tiles64, cap64, tiles32, cap32,
+                    hidden_f16, parts_f16, coefficients, output, markers, stream);
+            }
+            return repacked_experts_f16_tri_192<Q8Tile16>(gate_up, down, f16, tokens, jobs,
+                wmma_tiles, cap192, tiles128, cap128, tiles64, cap64, tiles32, cap32,
+                hidden_f16, parts_f16, coefficients, output, markers, stream);
+        }
+        const int cap128 = std::min(512, (tokens * routes) / 65 + 1);
         const int cap64 = expert_count;
         const int cap32 = expert_count;
         inkling_expert_tile * tiles64 = wmma_tiles + cap128;
@@ -5883,12 +10218,48 @@ int inkling_moe_wide_f16_ex(int quant, int tokens, const void * gate_up, const v
             coefficients, simd_groups, wmma_tiles, 1, tile_n, simd_cap, wmma_cap, markers, stream, f16)) {
         return error;
     }
+    if (quant == 140) {
+        return repacked_experts_f16<NVFP4Tile16>(gate_up, down, f16, tokens, jobs, wmma_tiles,
+            wmma_cap, tile_n, hidden_f16, parts_f16, coefficients, output, markers, stream,
+            gate_up_scale, down_scale);
+    }
+    if (quant == 114) {
+        return repacked_experts_f16<Q5KTile16, Q8Tile16>(gate_up, down, f16, tokens, jobs, wmma_tiles,
+            wmma_cap, tile_n, hidden_f16, parts_f16, coefficients, output, markers, stream);
+    }
+    if (quant == 113) {
+        return repacked_experts_f16<Q5KTile16>(gate_up, down, f16, tokens, jobs, wmma_tiles,
+            wmma_cap, tile_n, hidden_f16, parts_f16, coefficients, output, markers, stream);
+    }
     if (quant == 120) {
         return repacked_experts_f16<IQ4Tile16>(gate_up, down, f16, tokens, jobs, wmma_tiles,
             wmma_cap, tile_n, hidden_f16, parts_f16, coefficients, output, markers, stream);
     }
     return repacked_experts_f16<Q8Tile16>(gate_up, down, f16, tokens, jobs, wmma_tiles,
         wmma_cap, tile_n, hidden_f16, parts_f16, coefficients, output, markers, stream);
+}
+
+int inkling_moe_wide_f16_ex(int quant, int tokens, const void * gate_up, const void * down, const float * input,
+        void * act_f16, int act_f16_ready, const void * router, int router_f16, const float * bias,
+        float * logits, int32_t * ids, int32_t * jobs, int32_t * sizes, float * hidden, float * parts,
+        float * coefficients, float * output, inkling_expert_group * simd_groups,
+        inkling_expert_tile * wmma_tiles, const inkling_moe_markers * markers, void * opaque,
+        const float * gate_up_scale, const float * down_scale) {
+    if (!output) return hipErrorInvalidValue;
+    return inkling_moe_wide_f16_core(quant, tokens, gate_up, down, input, act_f16, act_f16_ready,
+        router, router_f16, bias, logits, ids, jobs, sizes, hidden, parts, coefficients, output,
+        simd_groups, wmma_tiles, markers, opaque, gate_up_scale, down_scale);
+}
+
+int inkling_moe_wide_f16_parts(int quant, int tokens, const void * gate_up, const void * down, const float * input,
+        void * act_f16, int act_f16_ready, const void * router, int router_f16, const float * bias,
+        float * logits, int32_t * ids, int32_t * jobs, int32_t * sizes, float * hidden, float * parts,
+        float * coefficients, inkling_expert_group * simd_groups,
+        inkling_expert_tile * wmma_tiles, const inkling_moe_markers * markers, void * opaque,
+        const float * gate_up_scale, const float * down_scale) {
+    return inkling_moe_wide_f16_core(quant, tokens, gate_up, down, input, act_f16, act_f16_ready,
+        router, router_f16, bias, logits, ids, jobs, sizes, hidden, parts, coefficients, nullptr,
+        simd_groups, wmma_tiles, markers, opaque, gate_up_scale, down_scale);
 }
 
 int inkling_moe_wide_f16(int quant, int tokens, const void * gate_up, const void * down, const float * input,

@@ -19,6 +19,9 @@ extern "C" {
 INKLING_CONTROLS_EXPORT int inkling_loop_normalize_bank(
     int tokens, const float * bank, float * normalized, void * stream);
 
+INKLING_CONTROLS_EXPORT int inkling_loop_normalize_bank_f16(
+    int tokens, const float * bank, float * normalized, void * normalized_f16, void * stream);
+
 // The four streams are ordered Q, K, V, FFN. Per-layer device buffers use
 // [layers][4][tokens] rows. Output row widths: message 2304, scale 1, partial 64.
 // Down weights are [layers][4][64][2][2304]. A non-null partial computes the

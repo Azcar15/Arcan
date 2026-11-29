@@ -79,6 +79,7 @@ typedef struct inkling_next_read {
     uint32_t * done_counter;
     float * down_partials;
     uint32_t * done_tile;
+    uint32_t * done_sense;
 } inkling_next_read;
 
 // Batch-1 fused MoE decode: fdot2 FP16 router, Wave-32 top-8, sdot4 repacked gate/up + SiTU -> Q8_1,
@@ -142,9 +143,19 @@ INKLING_EXPORT int inkling_moe_wide_f16_ex(
     float * logits, int32_t * route_ids, int32_t * expert_jobs, int32_t * expert_sizes,
     float * hidden, float * parts, float * coefficients, float * output,
     inkling_expert_group * simd_groups, inkling_expert_tile * wmma_tiles,
-    const inkling_moe_markers * markers, void * stream);
+    const inkling_moe_markers * markers, void * stream,
+    const float * gate_up_scale = nullptr, const float * down_scale = nullptr);
 
-// Repack raw expert weights (quant 8 -> 108 Q8Tile16, 20 -> 120 IQ4Tile16) on GPU.
+INKLING_EXPORT int inkling_moe_wide_f16_parts(
+    int quant, int tokens, const void * gate_up, const void * down, const float * input,
+    void * act_f16, int act_f16_ready, const void * router, int router_f16, const float * bias,
+    float * logits, int32_t * route_ids, int32_t * expert_jobs, int32_t * expert_sizes,
+    float * hidden, float * parts, float * coefficients, inkling_expert_group * simd_groups,
+    inkling_expert_tile * wmma_tiles, const inkling_moe_markers * markers, void * stream,
+    const float * gate_up_scale = nullptr, const float * down_scale = nullptr);
+
+// Repack raw expert weights (quant 8 -> 108 Q8Tile16, 20 -> 120 IQ4Tile16,
+// 40 -> 140 NVFP4Tile16, 13 -> 108 Q8Tile16 from Q5_K) on GPU.
 INKLING_EXPORT int inkling_repack_experts(
     int quant, const void * src, void * dst, int experts, int rows, int cols, void * stream);
 

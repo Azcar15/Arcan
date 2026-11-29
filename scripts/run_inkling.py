@@ -6,7 +6,7 @@ import ctypes as C
 import os
 from pathlib import Path
 import sys
-from time import perf_counter
+from time import perf_counter, sleep
 
 import numpy as np
 
@@ -17,6 +17,14 @@ GGUF_SOURCE = Path(os.environ["INKLING_GGUF_SOURCE"]) if os.environ.get("INKLING
 HIP_BIN = Path(os.environ.get("HIP_PATH", r"C:\Program Files\AMD\ROCm\6.2").rstrip("\\/")) / "bin"
 WIDTH, VOCAB, VISITS = 2304, 200058, 48
 P, I = C.c_void_p, C.c_int32
+KV_TYPE_MAP = {"q8": ("q8", 0), "q8_0": ("q8", 0), "8": ("q8", 0), "q4": ("q4", 1), "q4_0": ("q4", 1), "4": ("q4", 1)}
+
+
+def parse_kv_type(kv_type=None):
+    raw = (kv_type if kv_type is not None else os.environ.get("INKLING_KV_TYPE", "q8")).strip().lower()
+    if raw not in KV_TYPE_MAP:
+        raise ValueError(f"unsupported kv_type {kv_type!r} (expected 'q8' or 'q4')")
+    return KV_TYPE_MAP[raw]
 
 
 def bind(module, name, args, result=I):
@@ -43,6 +51,7 @@ class Device:
                 "hipFree": [P],
                 "hipHostMalloc": [C.POINTER(P), C.c_size_t, C.c_uint],
                 "hipHostFree": [P],
+                "hipHostGetDevicePointer": [C.POINTER(P), P, C.c_uint],
                 "hipMemcpy": [P, P, C.c_size_t, I],
                 "hipMemcpyAsync": [P, P, C.c_size_t, I, P],
                 "hipStreamCreate": [C.POINTER(P)],
@@ -77,6 +86,20 @@ class Device:
         self.call("hipMemcpy", ptr, data.ctypes.data, data.nbytes, 1)
         return ptr
 
+    def allocate_host_mapped(self, size):
+        hptr = P()
+        self.call("hipHostMalloc", C.byref(hptr), size, 0x02)
+        self.host_buffers.append(hptr)
+        dptr = P()
+        self.call("hipHostGetDevicePointer", C.byref(dptr), hptr, 0)
+        return hptr, dptr
+
+    def upload_host_mapped(self, data):
+        data = np.ascontiguousarray(data)
+        hptr, dptr = self.allocate_host_mapped(data.nbytes)
+        C.memmove(hptr.value, data.ctypes.data, data.nbytes)
+        return dptr
+
     def read(self, ptr, shape):
         value = np.empty(shape, dtype=np.float32)
         self.call("hipStreamSynchronize", self.stream)
@@ -87,6 +110,14 @@ class Device:
         free, total = C.c_size_t(), C.c_size_t()
         self.call("hipMemGetInfo", C.byref(free), C.byref(total))
         return free.value
+
+    def refresh_stream(self):
+        if self.stream:
+            self.call("hipStreamSynchronize", self.stream)
+            self.call("hipStreamDestroy", self.stream)
+            self.stream = P()
+        self.call("hipStreamCreate", C.byref(self.stream))
+        return self.stream
 
     def close(self):
         if not self.stream:
@@ -166,6 +197,7 @@ class LayerWeights(C.Structure):
         "q", "k", "v", "o", "gate", "rel", "sink", "k_dyn", "v_dyn",
         "q_clip", "rel_clip", "rel_bias", "attn_norm", "attn_read", "ffn_read", "ffn_norm",
         "k_conv", "v_conv", "attn_conv", "ffn_conv", "router", "router_bias", "gate_up", "down",
+        "gate_up_scale", "down_scale",
         "ctrl_gain", "ctrl_forget", "ctrl_norm",
     )] + [("expert_quant", I), ("windowed", I)]
 
@@ -176,11 +208,86 @@ class Weights(C.Structure):
     )] + [("layers", LayerWeights * 24), ("repacked_dense", I), ("f16_controls", I), ("f16_router", I), ("repacked_head", I)]
 
 
-def upload_model(device, path, gguf_source, context, repack_q8=None, repack_experts=None):
+class KvStats(C.Structure):
+    _fields_ = [
+        ("kv_type", I),
+        ("page_tokens", I),
+        ("allocated_pages", I),
+        ("max_pages", I),
+        ("page_bytes", C.c_uint64),
+        ("total_bytes", C.c_uint64),
+    ]
+
+
+class WeightArena:
+    """Exact-fit chunked VRAM slab sub-allocator eliminating per-tensor hipMalloc fragmentation."""
+
+    def __init__(self, device, max_slab=256 * 1024 * 1024, direct_threshold=64 * 1024 * 1024, align=256):
+        self.device = device
+        self.max_slab = max_slab
+        self.direct_threshold = direct_threshold
+        self.align = align
+        self.slabs = []
+        self._cur = []
+        self._cur_off = 0
+        self.paired_slabs = []
+        self.direct_items = []
+        self.packed_tensors = 0
+
+    def schedule(self, nbytes, target, field, uploader):
+        if nbytes >= self.direct_threshold:
+            self.direct_items.append((nbytes, target, field, uploader))
+            return
+        aligned = (nbytes + self.align - 1) & ~(self.align - 1)
+        if aligned > self.max_slab:
+            self.direct_items.append((nbytes, target, field, uploader))
+            return
+        if self._cur and self._cur_off + aligned > self.max_slab:
+            self.slabs.append((self._cur_off, self._cur))
+            self._cur = []
+            self._cur_off = 0
+        self._cur.append((self._cur_off, target, field, uploader))
+        self._cur_off += aligned
+        self.packed_tensors += 1
+
+    def schedule_slab_group(self, items):
+        entries = []
+        off = 0
+        for nbytes, target, field, uploader in items:
+            aligned = (nbytes + self.align - 1) & ~(self.align - 1)
+            entries.append((off, target, field, uploader))
+            off += aligned
+        self.paired_slabs.append((off, entries))
+
+    def commit(self):
+        if self._cur:
+            self.slabs.append((self._cur_off, self._cur))
+            self._cur = []
+            self._cur_off = 0
+        for slab_bytes, entries in self.slabs:
+            base = self.device.allocate(slab_bytes)
+            for off, target, field, uploader in entries:
+                ptr = P(base.value + off)
+                setattr(target, field, ptr)
+                uploader(ptr)
+        for slab_bytes, entries in self.paired_slabs:
+            base = self.device.allocate(slab_bytes)
+            for off, target, field, uploader in entries:
+                ptr = P(base.value + off)
+                setattr(target, field, ptr)
+                uploader(ptr)
+        for nbytes, target, field, uploader in self.direct_items:
+            ptr = self.device.allocate(nbytes)
+            setattr(target, field, ptr)
+            uploader(ptr)
+
+
+def upload_model(device, path, gguf_source, context, repack_q8=None, repack_experts=None, kv_type=None):
     if gguf_source is not None and Path(gguf_source).is_dir():
         sys.path.insert(0, str(gguf_source))
     from gguf import GGUFReader
 
+    kv_name, kv_type_id = parse_kv_type(kv_type)
     reader = GGUFReader(path, mode="r")
     fields = reader.fields
     if fields["general.architecture"].contents() != "inkling2_loop":
@@ -212,13 +319,57 @@ def upload_model(device, path, gguf_source, context, repack_q8=None, repack_expe
         raise ValueError("unsupported Inkling attention window pattern")
     tensors = {tensor.name: tensor for tensor in reader.tensors}
     sink_pad = 24 * (32 - 24) * (WIDTH // 32) * 34
-    resident = sum(t.n_bytes for t in tensors.values()) + sink_pad
-    cache = (40 * min(context, 1024) + 8 * context) * 1024 * 4
-    scratch = ((context + 63) // 64) * 24 * 4 * 130 * 4 + 480 * 1024 * 1024
+    resident = sink_pad
+    for t in tensors.values():
+        tt = int(t.tensor_type)
+        if tt == 13:
+            resident += (t.n_bytes * 24 + 21) // 22  # Q5_K (22 B/32) repacks to Q5KTile16 (24 B/32)
+        elif tt == 30:
+            resident += (t.n_bytes * 34 + 63) // 64  # BF16 (64 B/32) converts to Q8_0 (34 B/32)
+        else:
+            resident += t.n_bytes
+    env_lq8 = os.environ.get("INKLING_LOCAL_Q8")
+    use_local_q8 = (context >= 1024) and (env_lq8 != "0")
+    local_kv = (40 * 2 * 1064960) if use_local_q8 else (40 * min(context, 1024) * 1024 * 4)
+    page_bytes = 1179648 if kv_type_id == 1 else 2129920
+    if context >= 2048:
+        g_cap = ((context + 2047) // 2048) * 2048
+        global_kv = 8 * 2 * ((g_cap // 2048) * page_bytes)
+    else:
+        global_kv = 8 * context * 1024 * 4
+    cache = local_kv + global_kv
+    wide_est = 72 if (sys.platform == "win32" and context >= 98304) else 132
+    scratch = max(128, (context + 1023) // 1024) * 24 * 130 * 4 + wide_est * 1024 * 1024
     max_staging = 24 * 1024 * 1024
     free = device.free_bytes()
-    if resident + cache + scratch + max_staging > free:
-        raise MemoryError(f"GPU needs about {(resident + cache + scratch) / 2**30:.2f} GiB for this context, "
+    emb_bytes = tensors["token_embd.weight"].n_bytes
+    head_bytes = (VOCAB + 15) // 16 * (WIDTH // 32) * 544
+    embed_margin = (2048 if sys.platform == "win32" else 512) * 1024 * 1024
+    head_margin = 256 * 1024 * 1024
+
+    env_host_emb = os.environ.get("INKLING_HOST_EMBED")
+    if env_host_emb == "1":
+        use_host_embed = True
+    elif env_host_emb == "0":
+        use_host_embed = False
+    else:
+        use_host_embed = (free - (resident + cache + scratch + max_staging)) < embed_margin
+    effective_resident = resident - (emb_bytes if use_host_embed else 0)
+
+    env_host_head = os.environ.get("INKLING_HOST_HEAD")
+    if env_host_head == "1":
+        use_host_head = True
+        if sys.platform == "win32":
+            print("warning: INKLING_HOST_HEAD=1 is experimental on Windows ROCm and may trigger driver resets.",
+                  file=sys.stderr, flush=True)
+    elif env_host_head == "0" or sys.platform == "win32":
+        use_host_head = False
+    else:
+        use_host_head = (free - (effective_resident + cache + scratch + max_staging)) < head_margin
+    effective_resident -= (head_bytes if use_host_head else 0)
+
+    if effective_resident + cache + scratch + max_staging > free:
+        raise MemoryError(f"GPU needs about {(effective_resident + cache + scratch) / 2**30:.2f} GiB for this context, "
                           f"with {free / 2**30:.2f} GiB free")
 
     def tensor(name, shape, kind=0):
@@ -227,66 +378,136 @@ def upload_model(device, path, gguf_source, context, repack_q8=None, repack_expe
             raise ValueError(f"invalid tensor layout or type for {name}")
         return t.data
 
+    def bf16_to_q8_0(raw_u8, rows, cols):
+        u16 = np.frombuffer(np.ascontiguousarray(raw_u8), dtype=np.uint16).reshape(rows, cols)
+        f32 = (u16.astype(np.uint32) << 16).view(np.float32).reshape(rows, cols // 32, 32)
+        amax = np.max(np.abs(f32), axis=2)
+        scales = (amax / 127.0).astype(np.float16)
+        inv = np.where(scales > 0, 1.0 / scales.astype(np.float32), 0.0)
+        q = np.clip(np.rint(f32 * inv[:, :, None]), -127, 127).astype(np.int8)
+        out = np.empty((rows, cols // 32, 34), dtype=np.uint8)
+        out[:, :, :2] = scales.view(np.uint8).reshape(rows, cols // 32, 2)
+        out[:, :, 2:] = q.view(np.uint8)
+        return out
+
+    def tensor_q8_or_bf16(name, shape):
+        t = tensors.get(name)
+        if t is None or tuple(t.shape) != shape:
+            raise ValueError(f"invalid tensor layout for {name}")
+        tt = int(t.tensor_type)
+        if tt == 8:
+            return t.data
+        if tt == 30:
+            return bf16_to_q8_0(t.data, shape[1], shape[0])
+        raise ValueError(f"unsupported dense tensor type {tt} for {name}")
+
     prepared = Weights()
     prepared.repacked_dense = 1 if repack_q8 else 0
     prepared.f16_controls = 1
     prepared.f16_router = 1
     prepared.repacked_head = 1 if repack_q8 else 0
+    arena = WeightArena(device)
     staging = P()
     if repack_q8:
         device.call("hipMalloc", C.byref(staging), max_staging)
     try:
-        def upload_q8_tiled(data, rows, cols):
+        def schedule_raw(target, field, data):
+            arr = np.ascontiguousarray(data)
+
+            def _upload(ptr, a=arr):
+                device.call("hipMemcpy", ptr, a.ctypes.data, a.nbytes, 1)
+
+            arena.schedule(arr.nbytes, target, field, _upload)
+
+        def schedule_q8_tiled(target, field, data, rows, cols):
             if not repack_q8:
-                return device.upload(data)
+                schedule_raw(target, field, data)
+                return
             arr = np.ascontiguousarray(data)
             if arr.nbytes > max_staging:
                 raise ValueError("dense projection exceeds staging buffer")
             m_tiles = (rows + 15) // 16
-            dst = device.allocate(m_tiles * (cols // 32) * 544)
-            device.call("hipMemcpy", staging, arr.ctypes.data, arr.nbytes, 1)
-            check(repack_q8(staging, dst, rows, cols, device.stream), "repacking Q8 projection")
-            device.call("hipStreamSynchronize", device.stream)
-            return dst
+            nbytes = m_tiles * (cols // 32) * 544
 
-        def upload_q8_head(data, rows, cols):
+            def _upload(ptr, a=arr, r=rows, c=cols):
+                device.call("hipMemcpy", staging, a.ctypes.data, a.nbytes, 1)
+                check(repack_q8(staging, ptr, r, c, device.stream), "repacking Q8 projection")
+                device.call("hipStreamSynchronize", device.stream)
+
+            arena.schedule(nbytes, target, field, _upload)
+
+        def make_experts_item(target, field, quant, data, experts, rows, cols):
+            if not repack_experts:
+                arr = np.ascontiguousarray(data)
+                return (arr.nbytes, target, field, lambda ptr, a=arr: device.call("hipMemcpy", ptr, a.ctypes.data, a.nbytes, 1))
+            arr = np.ascontiguousarray(data)
+            m_tiles = (rows + 15) // 16
+            if quant == 8:
+                one_exp_src = rows * (cols // 32) * 34
+                tile_bytes = 544
+            elif quant == 20:
+                one_exp_src = rows * (cols // 32) * 18
+                tile_bytes = 288
+            elif quant == 40:
+                one_exp_src = rows * (cols // 64) * 36
+                tile_bytes = 288
+            elif quant == 13:
+                one_exp_src = rows * (cols // 256) * 176
+                tile_bytes = 384
+            else:
+                raise ValueError(f"unsupported expert quant {quant}")
+            one_exp_dst = m_tiles * (cols // 32) * tile_bytes
+            chunk = max(1, min(experts, max_staging // one_exp_src))
+
+            def _upload(ptr, a=arr, q=quant, ex=experts, ch=chunk, es=one_exp_src, ed=one_exp_dst, r=rows, c=cols):
+                for e0 in range(0, ex, ch):
+                    n_exp = min(ch, ex - e0)
+                    src_off = e0 * es
+                    dst_ptr = P(ptr.value + e0 * ed)
+                    device.call("hipMemcpy", staging, a.ctypes.data + src_off, n_exp * es, 1)
+                    check(repack_experts(q, staging, dst_ptr, n_exp, r, c, device.stream), "repacking experts")
+                    device.call("hipStreamSynchronize", device.stream)
+
+            return (experts * one_exp_dst, target, field, _upload)
+
+        def upload_q8_head(data, rows, cols, host_mapped=False):
             if not repack_q8:
-                return device.upload(data)
+                return device.upload_host_mapped(data) if host_mapped else device.upload(data)
             one_row = (cols // 32) * 34
             tile_row = (cols // 32) * 544
             m_tiles = (rows + 15) // 16
-            dst = device.allocate(m_tiles * tile_row)
             chunk_rows = ((max_staging // one_row) // 16) * 16
             if chunk_rows < 16:
                 raise ValueError("head staging chunk too small")
-            for r0 in range(0, rows, chunk_rows):
-                n_rows = min(chunk_rows, rows - r0)
-                block_arr = np.ascontiguousarray(data[r0:r0 + n_rows])
-                dst_ptr = P(dst.value + (r0 // 16) * tile_row)
-                device.call("hipMemcpy", staging, block_arr.ctypes.data, block_arr.nbytes, 1)
-                check(repack_q8(staging, dst_ptr, n_rows, cols, device.stream), "repacking Q8 head")
-                device.call("hipStreamSynchronize", device.stream)
-            return dst
+            if host_mapped:
+                hptr, dst = device.allocate_host_mapped(m_tiles * tile_row)
+                tmp_dst = P()
+                device.call("hipMalloc", C.byref(tmp_dst), (chunk_rows // 16) * tile_row)
+                try:
+                    for r0 in range(0, rows, chunk_rows):
+                        n_rows = min(chunk_rows, rows - r0)
+                        block_arr = np.ascontiguousarray(data[r0:r0 + n_rows])
+                        device.call("hipMemcpy", staging, block_arr.ctypes.data, block_arr.nbytes, 1)
+                        check(repack_q8(staging, tmp_dst, n_rows, cols, device.stream), "repacking Q8 head")
+                        device.call("hipStreamSynchronize", device.stream)
+                        out_bytes = ((n_rows + 15) // 16) * tile_row
+                        device.call("hipMemcpy", P(hptr.value + (r0 // 16) * tile_row), tmp_dst, out_bytes, 2)
+                finally:
+                    if tmp_dst:
+                        device.call("hipFree", tmp_dst)
+                return dst
 
-        def upload_experts_tiled(quant, data, experts, rows, cols):
-            if not repack_experts:
-                return device.upload(data)
-            arr = np.ascontiguousarray(data)
-            m_tiles = (rows + 15) // 16
-            raw_bytes = 34 if quant == 8 else 18
-            tile_bytes = 544 if quant == 8 else 288
-            one_exp_src = rows * (cols // 32) * raw_bytes
-            one_exp_dst = m_tiles * (cols // 32) * tile_bytes
-            chunk = max(1, min(experts, max_staging // one_exp_src))
-            dst = device.allocate(experts * one_exp_dst)
-            for e0 in range(0, experts, chunk):
-                n_exp = min(chunk, experts - e0)
-                src_off = e0 * one_exp_src
-                dst_ptr = P(dst.value + e0 * one_exp_dst)
-                device.call("hipMemcpy", staging, arr.ctypes.data + src_off, n_exp * one_exp_src, 1)
-                check(repack_experts(quant, staging, dst_ptr, n_exp, rows, cols, device.stream), "repacking experts")
-                device.call("hipStreamSynchronize", device.stream)
-            return dst
+            def _upload_head(ptr):
+                for r0 in range(0, rows, chunk_rows):
+                    n_rows = min(chunk_rows, rows - r0)
+                    block_arr = np.ascontiguousarray(data[r0:r0 + n_rows])
+                    dst_ptr = P(ptr.value + (r0 // 16) * tile_row)
+                    device.call("hipMemcpy", staging, block_arr.ctypes.data, block_arr.nbytes, 1)
+                    check(repack_q8(staging, dst_ptr, n_rows, cols, device.stream), "repacking Q8 head")
+                    device.call("hipStreamSynchronize", device.stream)
+
+            arena.schedule(m_tiles * tile_row, prepared, "head", _upload_head)
+            return None
 
         ctrl_query, ctrl_down = [], []
         for index, layer in enumerate(prepared.layers):
@@ -294,8 +515,8 @@ def upload_model(device, path, gguf_source, context, repack_q8=None, repack_expe
             layer.windowed = local
             prefix = f"blk.{index}."
 
-            def place(value, name, shape, kind=0):
-                setattr(layer, value, device.upload(tensor(prefix + name, shape, kind)))
+            def place(value, name, shape, kind=0, lay=layer, pfx=prefix):
+                schedule_raw(lay, value, tensor(pfx + name, shape, kind))
 
             for dest, name, shape in (
                 ("q", "attn_q", (WIDTH, 3072)), ("k", "attn_k", (WIDTH, 1024)),
@@ -303,7 +524,7 @@ def upload_model(device, path, gguf_source, context, repack_q8=None, repack_expe
                 ("gate", "attn_gate", (WIDTH, 3072)), ("rel", "attn_rel", (WIDTH, 384)),
                 ("sink", "attn_sink_proj", (WIDTH, 24)),
             ):
-                setattr(layer, dest, upload_q8_tiled(tensor(prefix + name + ".weight", shape, 8), shape[1], shape[0]))
+                schedule_q8_tiled(layer, dest, tensor_q8_or_bf16(prefix + name + ".weight", shape), shape[1], shape[0])
             for dest, name, shape in (
                 ("q_clip", "attn_q_clip", (128, 24)), ("rel_clip", "attn_rel_clip", (16, 24)),
                 ("rel_bias", "attn_rel_bias", (16, 1024)),
@@ -312,7 +533,7 @@ def upload_model(device, path, gguf_source, context, repack_q8=None, repack_expe
                 ("attn_conv", "attn_post_conv", (4, WIDTH)), ("ffn_conv", "ffn_post_conv", (4, WIDTH)),
             ):
                 place(dest, name + ".weight", shape)
-            layer.router = device.upload(np.ascontiguousarray(
+            schedule_raw(layer, "router", np.ascontiguousarray(
                 tensor(prefix + "ffn_gate_inp.weight", (WIDTH, 128)), dtype=np.float16))
             place("router_bias", "exp_probs_b.bias", (128,))
             if index:
@@ -321,48 +542,89 @@ def upload_model(device, path, gguf_source, context, repack_q8=None, repack_expe
                 norms = [tensor(prefix + "attn_norm.weight", (WIDTH,))] * 3
             else:
                 norms = [tensor(prefix + f"attn_{label}_inp_norm.weight", (WIDTH,)) for label in ("q", "k", "v")]
-                layer.k_dyn = upload_q8_tiled(tensor(prefix + "attn_k_conv_proj.weight", (WIDTH, 32), 8), 32, WIDTH)
-                layer.v_dyn = upload_q8_tiled(tensor(prefix + "attn_v_conv_proj.weight", (WIDTH, 32), 8), 32, WIDTH)
-            layer.attn_norm = device.upload(np.stack(norms))
-            quant = int(tensors[prefix + "ffn_gate_up_exps.weight"].tensor_type)
-            if quant not in (8, 20):
-                raise ValueError(f"unsupported Inkling expert format {quant}")
-            layer.expert_quant = quant + 100 if repack_experts else quant
-            layer.gate_up = upload_experts_tiled(
-                quant, tensor(prefix + "ffn_gate_up_exps.weight", (WIDTH, 2304, 128), quant), 128, 2304, WIDTH)
-            layer.down = upload_experts_tiled(
-                quant, tensor(prefix + "ffn_down_exps.weight", (1152, WIDTH, 128), quant), 128, WIDTH, 1152)
+                schedule_q8_tiled(layer, "k_dyn", tensor_q8_or_bf16(prefix + "attn_k_conv_proj.weight", (WIDTH, 32)), 32, WIDTH)
+                schedule_q8_tiled(layer, "v_dyn", tensor_q8_or_bf16(prefix + "attn_v_conv_proj.weight", (WIDTH, 32)), 32, WIDTH)
+            schedule_raw(layer, "attn_norm", np.stack(norms))
+            quant_gu = int(tensors[prefix + "ffn_gate_up_exps.weight"].tensor_type)
+            quant_dn = int(tensors[prefix + "ffn_down_exps.weight"].tensor_type)
+            if quant_gu not in (8, 13, 20, 40) or quant_dn not in (8, 13, 20, 40):
+                raise ValueError(f"unsupported Inkling expert format gu={quant_gu} dn={quant_dn}")
+            eff_gu = quant_gu + 100
+            eff_dn = quant_dn + 100
+            if repack_experts:
+                if eff_gu == eff_dn:
+                    layer.expert_quant = eff_gu
+                elif eff_gu == 113 and eff_dn == 108:
+                    layer.expert_quant = 114
+                else:
+                    raise ValueError(f"mismatched repacked expert formats gu={eff_gu} dn={eff_dn} at layer {index}")
+            else:
+                layer.expert_quant = quant_gu
+            if prefix + "ffn_gate_up_exps.scale" in tensors:
+                place("gate_up_scale", "ffn_gate_up_exps.scale", (128,))
+            if prefix + "ffn_down_exps.scale" in tensors:
+                place("down_scale", "ffn_down_exps.scale", (128,))
+            arena.schedule_slab_group([
+                make_experts_item(layer, "gate_up", quant_gu, tensor(prefix + "ffn_gate_up_exps.weight", (WIDTH, 2304, 128), quant_gu), 128, 2304, WIDTH),
+                make_experts_item(layer, "down", quant_dn, tensor(prefix + "ffn_down_exps.weight", (1152, WIDTH, 128), quant_dn), 128, WIDTH, 1152),
+            ])
             if 6 <= index < 18:
                 names = ("q", "k", "v", "ffn")
                 ctrl_query.append(tensor(prefix + "loop_msg_query.weight", (WIDTH, 4)))
                 ctrl_down.append(np.stack([tensor(prefix + f"loop_{name}_ctrl_down.weight", (2 * WIDTH, 64))
                                            for name in names]).astype(np.float16))
-                layer.ctrl_gain = device.upload(np.stack([
+                schedule_raw(layer, "ctrl_gain", np.stack([
                     tensor(prefix + f"loop_{name}_ctrl_gain.weight", (64, WIDTH)) for name in names]).astype(np.float16))
-                layer.ctrl_forget = device.upload(np.stack([
+                schedule_raw(layer, "ctrl_forget", np.stack([
                     tensor(prefix + f"loop_{name}_ctrl_forget.weight", (64, WIDTH)) for name in names]).astype(np.float16))
-                layer.ctrl_norm = device.upload(np.stack(norms + [tensor(prefix + "ffn_norm.weight", (WIDTH,))]))
-        prepared.ctrl_query = device.upload(np.stack(ctrl_query))
-        prepared.ctrl_down = device.upload(np.ascontiguousarray(np.stack(ctrl_down), dtype=np.float16))
-        prepared.head = upload_q8_head(tensor("output.weight", (WIDTH, 201024), 8)[:VOCAB], VOCAB, WIDTH)
+                schedule_raw(layer, "ctrl_norm", np.stack(norms + [tensor(prefix + "ffn_norm.weight", (WIDTH,))]))
+        schedule_raw(prepared, "ctrl_query", np.stack(ctrl_query))
+        schedule_raw(prepared, "ctrl_down", np.ascontiguousarray(np.stack(ctrl_down), dtype=np.float16))
+
+        head_data = tensor("output.weight", (WIDTH, 201024), 8)[:VOCAB]
+        if use_host_head:
+            prepared.head = upload_q8_head(head_data, VOCAB, WIDTH, host_mapped=True)
+        else:
+            upload_q8_head(head_data, VOCAB, WIDTH, host_mapped=False)
+
+        for dest, key, shape, kind in (
+            ("embedding", "token_embd.weight", (WIDTH, 201024), 8),
+            ("embedding_norm", "token_embd_norm.weight", (WIDTH,), 0),
+            ("head_norm", "output_norm.weight", (WIDTH,), 0),
+            ("head_read", "output_res_query.weight", (WIDTH,), 0),
+        ):
+            arr = tensor(key, shape, kind)
+            if key == "token_embd.weight" and use_host_embed:
+                setattr(prepared, dest, device.upload_host_mapped(arr))
+            else:
+                schedule_raw(prepared, dest, arr)
+
+        arena.commit()
+        host_parts = []
+        if use_host_embed:
+            host_parts.append("token_embd")
+        if use_host_head:
+            host_parts.append("output.weight")
+        host_note = f", host_mapped=[{', '.join(host_parts)}]" if host_parts else ""
+        print(
+            f"note: kv_type={kv_name}, WeightArena slabs={len(arena.slabs)} "
+            f"(packed {arena.packed_tensors} tensors) + {len(arena.paired_slabs)} expert slabs "
+            f"+ {len(arena.direct_items)} direct{host_note}.",
+            file=sys.stderr,
+            flush=True,
+        )
     finally:
         if staging:
             device.call("hipFree", staging)
             staging = P()
-    for dest, key, shape, kind in (
-        ("embedding", "token_embd.weight", (WIDTH, 201024), 8),
-        ("embedding_norm", "token_embd_norm.weight", (WIDTH,), 0),
-        ("head_norm", "output_norm.weight", (WIDTH,), 0),
-        ("head_read", "output_res_query.weight", (WIDTH,), 0),
-    ):
-        setattr(prepared, dest, device.upload(tensor(key, shape, kind)))
     return prepared
 
 
 class Decoder:
-    def __init__(self, model, context, hip_bin=HIP_BIN, gguf_source=GGUF_SOURCE):
+    def __init__(self, model, context, hip_bin=HIP_BIN, gguf_source=GGUF_SOURCE, kv_type=None):
         if not 1 <= context <= 1048576:
             raise ValueError("context must be between 1 and 1048576")
+        self.kv_type, kv_type_id = parse_kv_type(kv_type)
         self.device = Device(hip_bin)
         self.handle = P()
         self.trace_buffer = None
@@ -370,7 +632,11 @@ class Decoder:
         self.prefill_logits_cap = 0
         try:
             lib = C.CDLL(str(ROOT / "build" / "inkling_decode.dll"))
-            start = bind(lib, "inkling_session_create", [C.POINTER(Weights), I, P, C.POINTER(P)])
+            start = bind(lib, "inkling_session_create_ex", [C.POINTER(Weights), I, I, P, C.POINTER(P)])
+            self.reserve_kv_handle = bind(lib, "inkling_session_reserve_kv", [P, I])
+            self.kv_stats_handle = bind(lib, "inkling_session_kv_stats", [P, C.POINTER(KvStats)])
+            self.release_wide_handle = bind(lib, "inkling_session_release_wide", [P])
+            self.set_stream_handle = bind(lib, "inkling_session_set_stream", [P, P])
             repack_q8 = bind(lib, "inkling_repack_q8", [P, P, I, I, P])
             repack_experts = bind(lib, "inkling_repack_experts", [I, P, P, I, I, I, P])
             self.reset_handle = bind(lib, "inkling_session_reset", [P])
@@ -382,14 +648,16 @@ class Decoder:
             self.matrix_handle = bind(lib, "inkling_session_enable_prefill_matrix", [P, I])
             self.begin_handle = bind(lib, "inkling_session_begin_draft", [P])
             self.settle_handle = bind(lib, "inkling_session_settle_draft", [P, I])
-            weights = upload_model(self.device, model, gguf_source, context, repack_q8, repack_experts)
+            weights = upload_model(self.device, model, gguf_source, context, repack_q8, repack_experts, kv_type=self.kv_type)
             self.logits = self.device.allocate(VOCAB * 4)
-            self.argmax_dev = self.device.allocate(4)
+            self.argmax_pinned, self.argmax_dev = self.device.allocate_host_mapped(4)
             self.argmax_host = np.empty(1, dtype=np.int32)
-            self.argmax_pinned = self.device.allocate_host(4)
             self.argmax_pinned_i32 = C.cast(self.argmax_pinned, C.POINTER(I))
-            check(start(C.byref(weights), context, self.device.stream, C.byref(self.handle)), "allocating Inkling session")
+            self._sync_stream = self.device.hip.hipStreamSynchronize
+            check(start(C.byref(weights), context, kv_type_id, self.device.stream, C.byref(self.handle)), "allocating Inkling session")
             self.context, self.position, self.draft_start, self.prefill_matrix = context, 0, None, True
+            self._wide_cap = 0
+            self._prefill_chunks = 0
         except BaseException:
             self.close()
             raise
@@ -413,6 +681,29 @@ class Decoder:
         check(self.reset_handle(self.handle), "resetting Inkling session")
         self.position = 0
         self.draft_start = None
+        if self.context >= 98304:
+            self._wide_cap = 0
+
+    def reserve_kv(self, tokens):
+        if not 0 <= tokens <= self.context:
+            raise ValueError("reserve_kv tokens outside session context")
+        check(self.reserve_kv_handle(self.handle, tokens), "reserving Inkling KV pages")
+
+    def release_wide(self):
+        check(self.release_wide_handle(self.handle), "releasing Inkling wide scratch")
+        self._wide_cap = 0
+
+    def kv_stats(self):
+        st = KvStats()
+        check(self.kv_stats_handle(self.handle, C.byref(st)), "reading Inkling KV stats")
+        return {
+            "kv_type": "q4" if st.kv_type == 1 else "q8",
+            "page_tokens": int(st.page_tokens),
+            "allocated_pages": int(st.allocated_pages),
+            "max_pages": int(st.max_pages),
+            "page_bytes": int(st.page_bytes),
+            "total_bytes": int(st.total_bytes),
+        }
 
     def use_graph(self, enabled):
         check(self.graph_handle(self.handle, bool(enabled)), "selecting Inkling HIP graph execution")
@@ -431,14 +722,16 @@ class Decoder:
         self.draft_start = None
 
     def prefill_block(self, tokens, logits=True, all_logits=False):
-        count = len(tokens)
-        if not 1 <= count <= 2048 or any(not 0 <= token < VOCAB for token in tokens):
-            raise ValueError("prefill block must contain one to 2048 valid tokens")
+        arr = np.asarray(tokens, dtype=np.int32)
+        if arr.ndim != 1 or not 1 <= arr.size <= 4096 or int(arr.min()) < 0 or int(arr.max()) >= VOCAB:
+            raise ValueError("prefill block must contain one to 4096 valid tokens")
+        count = int(arr.size)
         if self.position + count > self.context:
             raise ValueError("Inkling context exhausted")
         if self.draft_start is not None:
             raise ValueError("commit or reject the draft before prefilling")
-        packet = (I * count)(*tokens)
+        arr = np.ascontiguousarray(arr, dtype=np.int32)
+        packet = arr.ctypes.data_as(C.POINTER(I))
         output = self.logits if logits else None
         if not all_logits and self.prefill_logits is not None:
             self.device.call("hipFree", self.prefill_logits)
@@ -456,22 +749,73 @@ class Decoder:
                 self.prefill_logits_cap = count
             output = self.prefill_logits
         check(self.prefill_handle(self.handle, packet, count, output, all_logits, None), "prefilling Inkling")
+        del arr
+        if count > 4 and self.prefill_matrix:
+            self._wide_cap = max(self._wide_cap, count)
         self.position += count
         if output:
             return self.device.read(output, (count, VOCAB) if all_logits else (VOCAB,))
         self.device.call("hipStreamSynchronize", self.device.stream)
         return None
 
-    def prefill(self, tokens, batch=1024):
-        if not tokens or not 1 <= batch <= 2048 or len(tokens) > self.context - self.position:
-            raise ValueError("expected a nonempty prompt inside the context and a batch size of one to 2048")
+    def prefill(self, tokens, batch=2048, wddm_yield_s=None):
+        if not tokens or not 1 <= batch <= 4096 or len(tokens) > self.context - self.position:
+            raise ValueError("expected a nonempty prompt inside the context and a batch size of one to 4096")
         if any(not 0 <= token < VOCAB for token in tokens):
             raise ValueError("prompt contains a token outside the vocabulary")
         if not self.prefill_matrix and batch > 32:
             batch = 32
-        for start in range(0, len(tokens), batch):
-            chunk = tokens[start:start + batch]
-            result = self.prefill_block(chunk, logits=start + len(chunk) == len(tokens))
+        self.reserve_kv(self.position + len(tokens))
+        if sys.platform == "win32" and batch > 1024 and self._wide_cap < 2048:
+            free_b = self.device.free_bytes()
+            if free_b < 650 * 1024 * 1024:
+                print(f"note: clamping prefill batch {batch} -> 1024 (free VRAM {free_b // (1024 * 1024)} MiB).", file=sys.stderr, flush=True)
+                batch = 1024
+        if wddm_yield_s is None and sys.platform == "win32":
+            env_yield_ms = os.environ.get("INKLING_WDDM_YIELD_MS")
+            if env_yield_ms is not None and env_yield_ms.strip() != "":
+                wddm_yield_s = max(0.0, float(env_yield_ms) * 1e-3)
+        adaptive_wddm = (wddm_yield_s is None) and (sys.platform == "win32")
+        start = 0
+        total = len(tokens)
+        result = None
+        while start < total:
+            if sys.platform == "win32":
+                if batch > 64 and (self.position >= 262144):
+                    eff_batch = 64
+                elif batch > 128 and (self.position >= 131072):
+                    eff_batch = 128
+                elif batch > 256 and ((self.context >= 98304) or (self.position >= 49152)):
+                    eff_batch = 256
+                elif batch > 512 and (self.position >= 32768):
+                    eff_batch = 512
+                elif batch > 1024 and (self.position >= 24576):
+                    eff_batch = 1024
+                else:
+                    eff_batch = batch
+            else:
+                eff_batch = batch
+            chunk = tokens[start:start + eff_batch]
+            start += len(chunk)
+            is_last = start == total
+            t0 = perf_counter() if adaptive_wddm else 0.0
+            result = self.prefill_block(chunk, logits=is_last)
+            if not is_last:
+                if adaptive_wddm:
+                    if self.context >= 98304:
+                        dt = perf_counter() - t0
+                        sleep(max(0.030, 0.15 * dt))
+                    elif self.position >= 32768:
+                        dt = perf_counter() - t0
+                        sleep(max(0.010, 0.05 * dt))
+                    elif total > 4096:
+                        dt = perf_counter() - t0
+                        if dt > 0.15:
+                            sleep(0.005)
+                elif wddm_yield_s and wddm_yield_s > 0.0:
+                    sleep(wddm_yield_s)
+        if self.context >= 98304 or (sys.platform == "win32" and self.context >= 32768 and self.position >= 16384):
+            self.release_wide()
         return result
 
     def step(self, token, logits=True, trace=False):
@@ -496,11 +840,15 @@ class Decoder:
         if self.position >= self.context:
             raise ValueError("Inkling context exhausted")
         out_logits = self.logits if logits else None
+        self.argmax_pinned_i32[0] = -3
         check(self.step_argmax_handle(self.handle, token, self.argmax_dev, out_logits), "decoding Inkling argmax")
         self.position += 1
-        self.device.call("hipMemcpyAsync", self.argmax_pinned, self.argmax_dev, 4, 2, self.device.stream)
-        self.device.call("hipStreamSynchronize", self.device.stream)
+        check(self._sync_stream(self.device.stream), "hipStreamSynchronize")
         chosen = int(self.argmax_pinned_i32[0])
+        if chosen == -3:
+            raise RuntimeError("Inkling GPU argmax produced no result (possible driver reset); reset session")
+        if chosen == -2:
+            raise RuntimeError("Inkling GPU grid barrier timed out (TDR prevented); reset session")
         if chosen < 0:
             raise FloatingPointError("nonfinite output from Inkling")
         if logits:
@@ -567,7 +915,7 @@ def main():
     source.add_argument("--prompt-file", type=Path)
     source.add_argument("--tokens", help="comma-separated input token IDs (runs without llama.cpp tokenizer)")
     parser.add_argument("--generate", type=int, default=32)
-    parser.add_argument("--prefill-batch", type=int, choices=range(1, 2049), default=1024)
+    parser.add_argument("--prefill-batch", type=int, choices=range(1, 4097), default=2048, metavar="1..4096")
     parser.add_argument("--hip-graph", action=argparse.BooleanOptionalAction, default=True,
                         help="replay captured HIP graphs")
     parser.add_argument("--prefill-matrix", action=argparse.BooleanOptionalAction, default=True,
@@ -575,6 +923,8 @@ def main():
     parser.add_argument("--full-logits", action="store_true",
                         help="read full 200k logits to CPU every decode step instead of on-GPU argmax")
     parser.add_argument("--context", type=int, default=4096)
+    parser.add_argument("--kv-type", choices=("q8", "q4"), default=None,
+                        help="KV cache quantization for global layers (default: q8 or INKLING_KV_TYPE)")
     parser.add_argument("--runtime", type=Path, default=DEFAULT_REF)
     parser.add_argument("--hip-bin", type=Path, default=HIP_BIN)
     parser.add_argument("--gguf-source", type=Path, default=GGUF_SOURCE)
@@ -594,20 +944,27 @@ def main():
             parser.error(f"--tokens IDs must be in 0..{VOCAB - 1}")
         if len(ids) + args.generate - 1 > args.context:
             parser.error("the prompt and generation exceed the context")
-        with Decoder(args.model, args.context, args.hip_bin, args.gguf_source) as decoder:
+        with Decoder(args.model, args.context, args.hip_bin, args.gguf_source, kv_type=args.kv_type) as decoder:
             decoder.use_graph(args.hip_graph)
             decoder.use_prefill_matrix(args.prefill_matrix)
             _run_generation(decoder, ids, args.prefill_batch, args.generate, args.full_logits, tokenizer=None)
         return
 
     prompt = args.prompt if args.prompt is not None else args.prompt_file.read_text(encoding="utf-8")
-    with Reference(args.model, args.runtime) as tokenizer:
+    ref_dll = ROOT / "build" / "inkling_reference.dll"
+    if ref_dll.exists() and Path(args.runtime).exists():
+        tok_ctx = Reference(args.model, args.runtime)
+    else:
+        from inkling_tokenizer import InklingTokenizer
+
+        tok_ctx = InklingTokenizer(args.model, args.gguf_source)
+    with tok_ctx as tokenizer:
         ids = tokenizer.tokenize(prompt)
         if not ids:
             parser.error("the prompt produced no tokens")
         if len(ids) + args.generate - 1 > args.context:
             parser.error("the prompt and generation exceed the context")
-        with Decoder(args.model, args.context, args.hip_bin, args.gguf_source) as decoder:
+        with Decoder(args.model, args.context, args.hip_bin, args.gguf_source, kv_type=args.kv_type) as decoder:
             decoder.use_graph(args.hip_graph)
             decoder.use_prefill_matrix(args.prefill_matrix)
             _run_generation(decoder, ids, args.prefill_batch, args.generate, args.full_logits, tokenizer=tokenizer)

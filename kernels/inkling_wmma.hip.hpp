@@ -101,6 +101,36 @@ __device__ __forceinline__ InklingAccumulator inkling_wmma_mma(
     #endif
 }
 
+using InklingI8Fragment = int __attribute__((ext_vector_type(4)));
+using InklingI32Accumulator = int __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ InklingI8Fragment inkling_load_i8_frag_swz32(
+        const int8_t (*buf)[32], int row, int kk_half) {
+    const int swz = (row >> 2) & 1;
+    const uint4 v = *reinterpret_cast<const uint4 *>(&buf[row][(kk_half ^ swz) * 16]);
+    InklingI8Fragment frag;
+    __builtin_memcpy(&frag, &v, 16);
+    return frag;
+}
+
+__device__ __forceinline__ InklingI32Accumulator inkling_wmma_i8(
+        InklingI8Fragment a, InklingI8Fragment b, InklingI32Accumulator acc) {
+    #if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, acc, false);
+    #else
+    return acc;
+    #endif
+}
+
+__device__ __forceinline__ InklingI32Accumulator inkling_wmma_u8s8(
+        InklingI8Fragment a, InklingI8Fragment b, InklingI32Accumulator acc) {
+    #if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a, true, b, acc, false);
+    #else
+    return acc;
+    #endif
+}
+
 using InklingHalf2 = _Float16 __attribute__((ext_vector_type(2)));
 
 __device__ __forceinline__ void inkling_u8x4_to_frag(
@@ -139,6 +169,51 @@ __device__ __forceinline__ uint4 inkling_u8x8_to_u4(
     struct { InklingHalf2 p0, p1, p2, p3; } packed{
         (h0 + neg_bias) * sc2, (h1 + neg_bias) * sc2,
         (h2 + neg_bias) * sc2, (h3 + neg_bias) * sc2
+    };
+    uint4 out;
+    __builtin_memcpy(&out, &packed, 16);
+    return out;
+}
+
+__device__ __forceinline__ uint4 inkling_q5x8_to_u4(
+        uint32_t u0, uint32_t u1, InklingHalf2 d2, InklingHalf2 neg_m2) {
+    constexpr InklingHalf2 neg_1024{static_cast<_Float16>(-1024.0f), static_cast<_Float16>(-1024.0f)};
+    const uint32_t a01 = __builtin_amdgcn_perm(0x00006464u, u0, 0x04010400u);
+    const uint32_t a23 = __builtin_amdgcn_perm(0x00006464u, u0, 0x04030402u);
+    const uint32_t b01 = __builtin_amdgcn_perm(0x00006464u, u1, 0x04010400u);
+    const uint32_t b23 = __builtin_amdgcn_perm(0x00006464u, u1, 0x04030402u);
+    InklingHalf2 h0, h1, h2, h3;
+    __builtin_memcpy(&h0, &a01, 4);
+    __builtin_memcpy(&h1, &a23, 4);
+    __builtin_memcpy(&h2, &b01, 4);
+    __builtin_memcpy(&h3, &b23, 4);
+    struct { InklingHalf2 p0, p1, p2, p3; } packed{
+        (h0 + neg_1024) * d2 + neg_m2, (h1 + neg_1024) * d2 + neg_m2,
+        (h2 + neg_1024) * d2 + neg_m2, (h3 + neg_1024) * d2 + neg_m2
+    };
+    uint4 out;
+    __builtin_memcpy(&out, &packed, 16);
+    return out;
+}
+
+__device__ __forceinline__ uint4 inkling_q4x8_to_u4(
+        uint32_t raw32, InklingHalf2 sc2) {
+    constexpr InklingHalf2 neg_1032{static_cast<_Float16>(-1032.0f), static_cast<_Float16>(-1032.0f)};
+    const uint32_t x = raw32 ^ 0x88888888u;
+    const uint32_t lo = x & 0x0F0F0F0Fu;
+    const uint32_t hi = (x >> 4) & 0x0F0F0F0Fu;
+    const uint32_t a01 = __builtin_amdgcn_perm(hi, lo, 0x0c040c00u) | 0x64006400u;
+    const uint32_t a23 = __builtin_amdgcn_perm(hi, lo, 0x0c050c01u) | 0x64006400u;
+    const uint32_t b01 = __builtin_amdgcn_perm(hi, lo, 0x0c060c02u) | 0x64006400u;
+    const uint32_t b23 = __builtin_amdgcn_perm(hi, lo, 0x0c070c03u) | 0x64006400u;
+    InklingHalf2 h0, h1, h2, h3;
+    __builtin_memcpy(&h0, &a01, 4);
+    __builtin_memcpy(&h1, &a23, 4);
+    __builtin_memcpy(&h2, &b01, 4);
+    __builtin_memcpy(&h3, &b23, 4);
+    struct { InklingHalf2 p0, p1, p2, p3; } packed{
+        (h0 + neg_1032) * sc2, (h1 + neg_1032) * sc2,
+        (h2 + neg_1032) * sc2, (h3 + neg_1032) * sc2
     };
     uint4 out;
     __builtin_memcpy(&out, &packed, 16);
@@ -230,13 +305,16 @@ __device__ __forceinline__ bool inkling_last_block_arrive(uint32_t * counter, ui
         if (last) {
             #if defined(__HIP_DEVICE_COMPILE__)
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-            asm volatile("buffer_gl1_inv\n\tbuffer_gl0_inv" ::: "memory");
             #endif
             __hip_atomic_store(counter, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
         is_last = last ? 1u : 0u;
     }
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
     __syncthreads();
+#endif
     return is_last != 0u;
 }
 
@@ -254,7 +332,49 @@ __device__ __forceinline__ uint32_t inkling_load_gl2_u32(const uint32_t * ptr) {
 #endif
 }
 
-__device__ __forceinline__ void inkling_grid_barrier(
+__device__ __forceinline__ uint2 inkling_load_gl2_u2(const uint2 * ptr) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint64_t v;
+    asm volatile(
+        "global_load_b64 %0, %1, off glc dlc\n\t"
+        "s_waitcnt vmcnt(0)"
+        : "=v"(v) : "v"(ptr));
+    uint2 out;
+    __builtin_memcpy(&out, &v, 8);
+    return out;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ float inkling_load_gl2_f32(const float * ptr) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __uint_as_float(__hip_atomic_load(
+        reinterpret_cast<const uint32_t *>(ptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ float4 inkling_load_gl2_f4(const float4 * ptr) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t * p = reinterpret_cast<const uint32_t *>(ptr);
+    float4 out;
+    out.x = __uint_as_float(__hip_atomic_load(p + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+    out.y = __uint_as_float(__hip_atomic_load(p + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+    out.z = __uint_as_float(__hip_atomic_load(p + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+    out.w = __uint_as_float(__hip_atomic_load(p + 3, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+    return out;
+#else
+    return *ptr;
+#endif
+}
+
+constexpr uint32_t kInklingBarrierPoison = 0x8000u;
+constexpr uint32_t kInklingBarrierSpinCap = (1u << 22);
+
+template<bool InvCache = true>
+__device__ __forceinline__ bool inkling_grid_barrier(
         uint32_t * arrive, uint32_t * sense, uint32_t expected) {
     (void)arrive;
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -262,21 +382,127 @@ __device__ __forceinline__ void inkling_grid_barrier(
 #else
     __syncthreads();
 #endif
+    __shared__ uint32_t s_ok;
     if (threadIdx.x == 0) {
+        uint32_t ok = 1u;
         const uint32_t old = __hip_atomic_fetch_add(
-            sense, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        const uint32_t nxt = (old + (1u << 16)) & 0xffff0000u;
-        if ((old & 0xffffu) + 1u == expected) {
+            sense, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        if ((old & kInklingBarrierPoison) != 0u) {
+            __hip_atomic_fetch_or(sense, kInklingBarrierPoison, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            ok = 0u;
+        } else if (((old & 0x7fffu) + 1u) == expected) {
+            const uint32_t nxt = (old + (1u << 16)) & 0xffff0000u;
             __hip_atomic_store(sense, nxt, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         } else {
-            while ((inkling_load_gl2_u32(sense) & 0xffff0000u) != nxt) {
+            const uint32_t nxt = (old + (1u << 16)) & 0xffff0000u;
+            uint32_t spins = 0u;
+            while (true) {
+                const uint32_t cur = inkling_load_gl2_u32(sense);
+                if ((cur & kInklingBarrierPoison) != 0u) {
+                    ok = 0u;
+                    break;
+                }
+                if ((cur & 0xffff0000u) == nxt) break;
+                if (++spins > kInklingBarrierSpinCap) {
+                    __hip_atomic_fetch_or(sense, kInklingBarrierPoison, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    ok = 0u;
+                    break;
+                }
             }
         }
-        #if defined(__HIP_DEVICE_COMPILE__)
-        asm volatile("buffer_gl1_inv\n\tbuffer_gl0_inv" ::: "memory");
-        #endif
+        if constexpr (InvCache) {
+            #if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            #endif
+        }
+        s_ok = ok;
     }
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
     __syncthreads();
+#endif
+    return s_ok != 0u;
 }
+
+#if defined(__HIP_DEVICE_COMPILE__)
+template<typename T>
+using InklingGlobalPtr = __attribute__((address_space(1))) const T *;
+
+template<typename T>
+__device__ __forceinline__ T inkling_gload(const T * p) {
+    if constexpr (sizeof(T) == 16) {
+        using Vec4u = uint32_t __attribute__((ext_vector_type(4)));
+        const Vec4u v = *(InklingGlobalPtr<Vec4u>)(reinterpret_cast<const Vec4u *>(p));
+        T out;
+        __builtin_memcpy(&out, &v, 16);
+        return out;
+    } else if constexpr (sizeof(T) == 8) {
+        using Vec2u = uint32_t __attribute__((ext_vector_type(2)));
+        const Vec2u v = *(InklingGlobalPtr<Vec2u>)(reinterpret_cast<const Vec2u *>(p));
+        T out;
+        __builtin_memcpy(&out, &v, 8);
+        return out;
+    } else if constexpr (sizeof(T) == 4) {
+        const uint32_t v = *(InklingGlobalPtr<uint32_t>)(reinterpret_cast<const uint32_t *>(p));
+        T out;
+        __builtin_memcpy(&out, &v, 4);
+        return out;
+    } else if constexpr (sizeof(T) == 2) {
+        const uint16_t v = *(InklingGlobalPtr<uint16_t>)(reinterpret_cast<const uint16_t *>(p));
+        T out;
+        __builtin_memcpy(&out, &v, 2);
+        return out;
+    } else {
+        return *(InklingGlobalPtr<T>)(p);
+    }
+}
+
+template<typename T>
+__device__ __forceinline__ T inkling_ntload(const T * p) {
+    if constexpr (sizeof(T) == 16) {
+        using Vec4u = uint32_t __attribute__((ext_vector_type(4)));
+        const Vec4u v = __builtin_nontemporal_load((InklingGlobalPtr<Vec4u>)(reinterpret_cast<const Vec4u *>(p)));
+        T out;
+        __builtin_memcpy(&out, &v, 16);
+        return out;
+    } else if constexpr (sizeof(T) == 8) {
+        using Vec2u = uint32_t __attribute__((ext_vector_type(2)));
+        const Vec2u v = __builtin_nontemporal_load((InklingGlobalPtr<Vec2u>)(reinterpret_cast<const Vec2u *>(p)));
+        T out;
+        __builtin_memcpy(&out, &v, 8);
+        return out;
+    } else if constexpr (sizeof(T) == 4) {
+        const uint32_t v = __builtin_nontemporal_load((InklingGlobalPtr<uint32_t>)(reinterpret_cast<const uint32_t *>(p)));
+        T out;
+        __builtin_memcpy(&out, &v, 4);
+        return out;
+    } else if constexpr (sizeof(T) == 2) {
+        const uint16_t v = __builtin_nontemporal_load((InklingGlobalPtr<uint16_t>)(reinterpret_cast<const uint16_t *>(p)));
+        T out;
+        __builtin_memcpy(&out, &v, 2);
+        return out;
+    } else {
+        return inkling_gload(p);
+    }
+}
+
+template<typename T>
+__device__ __forceinline__ const T * inkling_uniform_ptr(const T * p) {
+    const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+    const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u));
+    const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(u >> 32));
+    return reinterpret_cast<const T *>((static_cast<uintptr_t>(hi) << 32) | lo);
+}
+#else
+template<typename T>
+using InklingGlobalPtr = const T *;
+template<typename T>
+__host__ __device__ __forceinline__ T inkling_gload(const T * p) { return *p; }
+template<typename T>
+__host__ __device__ __forceinline__ T inkling_ntload(const T * p) { return *p; }
+template<typename T>
+__host__ __device__ __forceinline__ const T * inkling_uniform_ptr(const T * p) { return p; }
+#endif
 
 #endif

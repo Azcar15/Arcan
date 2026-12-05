@@ -77,6 +77,12 @@ INKLING_DECODE_EXPORT int inkling_session_enable_prefill_matrix(inkling_session 
 INKLING_DECODE_EXPORT int inkling_session_begin_draft(inkling_session * session);
 INKLING_DECODE_EXPORT int inkling_session_settle_draft(inkling_session * session, int accepted);
 
+// Host-RAM bit-exact snapshot & rewind for local SWA-1024 KV ring + conv history.
+// Global paged KV pages [0..target_pos-1] stay intact in VRAM; zero extra VRAM used.
+INKLING_DECODE_EXPORT int inkling_session_snapshot_size(const inkling_session * session, uint64_t * out_bytes);
+INKLING_DECODE_EXPORT int inkling_session_save_state(inkling_session * session, void * host_dst, uint64_t dst_bytes, int * out_pos);
+INKLING_DECODE_EXPORT int inkling_session_restore_state(inkling_session * session, const void * host_src, uint64_t src_bytes, int target_pos);
+
 // Submit one token. logits may be null to skip the head. The optional device
 // trace contains 48 x 2304 F32 activations after each logical layer visit.
 INKLING_DECODE_EXPORT int inkling_session_step(inkling_session * session,
@@ -88,12 +94,51 @@ INKLING_DECODE_EXPORT int inkling_session_step(inkling_session * session,
 INKLING_DECODE_EXPORT int inkling_session_step_argmax(inkling_session * session,
     int token, int32_t * out_token, float * logits);
 
+// Optional 1-row device buffer float[4 * 2304] captured during B=1 step / step_argmax
+// (at exact DFlash2 tap visits [5, 23, 41, 48]) for zero-gap B=1 <-> speculative transitions.
+INKLING_DECODE_EXPORT int inkling_session_set_step_aux(inkling_session * session,
+    float * aux_features);
+
 // Process up to 1024 consecutive prompt tokens. Causality is preserved within
 // each visit. With all_logits=0 only the last row is written, or all rows when
 // all_logits=1. A non-null trace contains count x 48 x 2304 F32 activations.
 // This entry point is for a committed prefix, outside a draft.
 INKLING_DECODE_EXPORT int inkling_session_prefill(inkling_session * session,
     const int32_t * tokens, int count, float * logits, int all_logits, float * trace);
+
+// Fast small-batch (1 <= count <= 64) speculative verification forward pass.
+// Compatible with begin_draft()/settle_draft() rollback.
+// - out_tokens (optional device int32[count]): greedy argmax token IDs on GPU.
+// - logits (optional device float[count * 201024]): softcapped logits for all count tokens.
+// - aux_features (optional device float[count * 4 * 2304]): DFlash2 target features
+//   at logical visits [5, 23, 41, 48] (post il=4, il=28, il=46, and post head_norm).
+INKLING_DECODE_EXPORT int inkling_session_verify(inkling_session * session,
+    const int32_t * tokens, int count, int32_t * out_tokens, float * logits,
+    float * aux_features);
+
+// Tree-structured speculative verification forward pass (1 <= count <= 16) inside the
+// existing captured verify HIP graphs (zero extra graphs!).
+// - parent[t]: parent node index in [0..t-1] (parent[0] = -1 for root).
+// - depth[t]:  logical depth from root (depth[0] = 0, depth[t] = depth[parent[t]] + 1).
+// - mask[t]:   uint16 ancestor bitmask including self (bit j set iff j is ancestor of t or j == t).
+// Must be called inside begin_draft() and settled via inkling_session_settle_draft_tree().
+INKLING_DECODE_EXPORT int inkling_session_verify_tree(inkling_session * session,
+    const int32_t * tokens, const int8_t * parent, const int8_t * depth,
+    const uint16_t * mask, int count, int32_t * out_tokens, float * logits,
+    float * aux_features);
+
+// Settle a tree-verified draft along accepted root-to-node path indices
+// path[0..path_len-1] (strictly increasing in [0..count-1], path[k] >= k).
+// Compacts KV cache, conv history, and optional DFlash2 aux_features in-place on GPU,
+// and restores any local SWA ring slots overwritten by rejected tree nodes.
+INKLING_DECODE_EXPORT int inkling_session_settle_draft_tree(inkling_session * session,
+    const int32_t * path, int path_len, float * aux_features);
+
+// Prefill prompt tokens (1 <= count <= 4096) and optionally capture 4-layer DFlash2
+// aux_features (device float[count * 4 * 2304]) in a single pass.
+INKLING_DECODE_EXPORT int inkling_session_prefill_aux(inkling_session * session,
+    const int32_t * tokens, int count, float * logits, int all_logits,
+    float * aux_features);
 
 typedef struct inkling_step_timings {
     float total_ms, attention_ms, ffn_input_ms, moe_ms, ffn_tail_ms, head_ms;

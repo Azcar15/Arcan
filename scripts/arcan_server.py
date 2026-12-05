@@ -7,6 +7,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import queue
+import sys
 import threading
 from time import perf_counter, time
 import uuid
@@ -15,6 +17,14 @@ import numpy as np
 
 from inkling_tokenizer import InklingTokenizer
 from run_inkling import DEFAULT_MODEL, GGUF_SOURCE, HIP_BIN, Decoder
+
+
+def _infer_quant_label(model_path: Path) -> str:
+    stem = model_path.stem.upper()
+    for label in ("NVFP4-ALL", "NVFP4-23", "NVFP4", "UD-Q4_K_M", "Q4_K_M", "IQ4_NL", "Q8_0", "BF16", "F16"):
+        if label in stem:
+            return label
+    return "GGUF"
 
 
 def _cors_headers(handler: BaseHTTPRequestHandler):
@@ -144,7 +154,7 @@ def _sample_from_logits(
 
 
 class ArcanEngine:
-    """Thread-safe single-GPU engine wrapper with KV prefix caching."""
+    """Thread-safe single-GPU engine wrapper with KV prefix caching and optional DFlash2+SAM MTP."""
 
     def __init__(
         self,
@@ -157,26 +167,267 @@ class ArcanEngine:
         gguf_source: Path | None,
         default_effort: float,
         kv_type: str | None = None,
+        draft_path: Path | None = None,
+        draft_wquant: str | None = None,
+        draft_cbquant: str | None = None,
     ):
         self.model_path = model_path.resolve()
         self.model_size_bytes = self.model_path.stat().st_size
         self.model_name = model_name
+        self.quant_label = _infer_quant_label(self.model_path)
         self.context = context
         self.prefill_batch = prefill_batch
         self.default_effort = default_effort
         self.lock = threading.Lock()
         self.tokenizer = InklingTokenizer(self.model_path, gguf_source)
+        self.stop_ids = set(self.tokenizer.eog_ids)
         self.decoder = Decoder(self.model_path, context, hip_bin, gguf_source, kv_type=kv_type)
         self.kv_type = self.decoder.kv_type
         self.decoder.use_graph(use_graph)
         self.decoder.use_prefill_matrix(True)
+        self.draft = None
+        if draft_path is not None:
+            from dflash2_spec import DFlash2Draft
+
+            self.draft = DFlash2Draft(
+                draft_path,
+                self.decoder,
+                weight_quant=draft_wquant,
+                cb_quant=draft_cbquant,
+            )
+            if not use_graph:
+                self.draft.enable_graph(False)
         self.cached_ids: list[int] = []
         self.cached_logits: np.ndarray | None = None
         self.cached_argmax: int | None = None
         self.requests_served = 0
 
+    def speculative_info(self) -> dict:
+        draft = getattr(self, "draft", None)
+        if draft is None:
+            return {"enabled": False}
+        return {
+            "enabled": True,
+            "engine": "dflash2+sam",
+            "draft_dir": str(draft.draft_dir),
+            "weight_quant": draft.weight_quant,
+            "cb_quant": draft.cb_quant,
+            "q4_head": bool(draft.use_q4_head),
+        }
+
     def close(self):
+        draft = getattr(self, "draft", None)
+        if draft is not None:
+            draft.close()
         self.decoder.close()
+
+    def _prefill_with_cache_draft(self, prompt_ids: list[int]) -> tuple[float, int, int, np.ndarray]:
+        """Prefill target + DFlash2 draft reusing matching KV prefix when prompt strictly extends cached_ids."""
+        if not prompt_ids:
+            raise ValueError("Prompt produced 0 tokens")
+        if len(prompt_ids) >= self.context:
+            raise ValueError(f"Prompt length {len(prompt_ids)} exceeds server context {self.context}")
+
+        t0 = perf_counter()
+        lcp = 0
+        limit = min(len(self.cached_ids), len(prompt_ids))
+        while lcp < limit and self.cached_ids[lcp] == prompt_ids[lcp]:
+            lcp += 1
+
+        kv_synced = (
+            self.decoder.position == len(self.cached_ids)
+            and self.draft.ctx_len == len(self.cached_ids)
+        )
+
+        if kv_synced and lcp == len(self.cached_ids) == len(prompt_ids) and self.cached_logits is not None:
+            return perf_counter() - t0, lcp, 0, self.cached_logits
+
+        if kv_synced and len(self.cached_ids) > 0 and lcp == len(self.cached_ids) and len(prompt_ids) > lcp:
+            suffix = prompt_ids[lcp:]
+        else:
+            if len(self.cached_ids) > 0 or self.decoder.position > 0 or self.draft.ctx_len > 0:
+                self.decoder.reset()
+                self.draft.reset()
+                self.cached_ids = []
+                self.cached_logits = None
+                self.cached_argmax = None
+            lcp = 0
+            suffix = prompt_ids
+
+        pf_batch = min(self.prefill_batch, 128 if (sys.platform == "win32" and len(suffix) <= 1024) else self.prefill_batch)
+        logits = self.draft.prefill_aux_and_ingest(suffix, batch=pf_batch)
+        if not np.isfinite(logits).all():
+            raise FloatingPointError("nonfinite logits after prefill")
+        self.cached_ids = list(prompt_ids)
+        self.cached_logits = logits
+        self.cached_argmax = int(np.argmax(logits))
+        return perf_counter() - t0, lcp, len(suffix), logits
+
+    def _generate_stream_draft(self, prompt_ids: list[int], params: dict, initial_section: str = "content"):
+        """Yield incremental generation chunks via DFlash2 + SAM speculative decoding under the engine lock."""
+        max_tokens = int(params.get("max_tokens", 512))
+        temperature = float(params.get("temperature", 0.0))
+        top_k = int(params.get("top_k", 40))
+        top_p = float(params.get("top_p", 0.95))
+        min_p = float(params.get("min_p", 0.0))
+        repeat_penalty = float(params.get("repeat_penalty", 1.0))
+        presence_penalty = float(params.get("presence_penalty", 0.0))
+        frequency_penalty = float(params.get("frequency_penalty", 0.0))
+        stop_strs = [s for s in (params.get("stop") or []) if isinstance(s, str) and s]
+        seed = params.get("seed")
+
+        with self.lock:
+            self.requests_served += 1
+            avail = self.context - len(prompt_ids)
+            if avail < 1:
+                raise ValueError(f"Prompt length {len(prompt_ids)} leaves no room in context {self.context}")
+            max_tokens = max(1, min(max_tokens, avail))
+
+            pf_s, cached_n, eval_n, first_logits = self._prefill_with_cache_draft(prompt_ids)
+            splitter = InklingOutputSplitter(initial_section=initial_section)
+            utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            stop_tail = max((len(s) for s in stop_strs), default=0)
+
+            tok_q: queue.Queue = queue.Queue()
+            cancel_ev = threading.Event()
+            worker_out: dict = {}
+
+            def _on_tokens(chunk: list[int]) -> bool:
+                if cancel_ev.is_set():
+                    return False
+                tok_q.put(("tokens", list(chunk)))
+                return not cancel_ev.is_set()
+
+            def _worker():
+                try:
+                    res = self.draft.generate_speculative(
+                        prompt_ids,
+                        max_new_tokens=max_tokens,
+                        stop_ids=self.stop_ids,
+                        temperature=temperature,
+                        top_k=top_k,
+                        top_p=top_p,
+                        min_p=min_p,
+                        repeat_penalty=repeat_penalty,
+                        presence_penalty=presence_penalty,
+                        frequency_penalty=frequency_penalty,
+                        seed=seed,
+                        on_tokens=_on_tokens,
+                        cancel_event=cancel_ev,
+                        pre_first_logits=first_logits,
+                    )
+                    worker_out["res"] = res
+                except BaseException as exc:
+                    worker_out["error"] = exc
+                finally:
+                    tok_q.put(("eof", None))
+
+            gen_start = perf_counter()
+            emitted_ids: list[int] = []
+            finish_reason = "length"
+            full_raw = ""
+            stopped_early = False
+
+            worker = threading.Thread(target=_worker, name="arcan-dflash2-worker", daemon=True)
+            worker.start()
+            try:
+                while True:
+                    kind_q, payload = tok_q.get()
+                    if kind_q == "eof":
+                        break
+                    for tok_id in payload:
+                        if self.tokenizer.is_eog(tok_id):
+                            finish_reason = "stop"
+                            stopped_early = True
+                            cancel_ev.set()
+                            break
+
+                        emitted_ids.append(tok_id)
+                        if self.tokenizer.is_special(tok_id):
+                            flushed = utf8_dec.decode(b"", final=True)
+                            utf8_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                            tag = self.tokenizer.tokens[tok_id]
+                            events = splitter.feed_text(flushed) + splitter.feed_special(tag)
+                        else:
+                            piece = utf8_dec.decode(self.tokenizer.piece_bytes(tok_id), final=False)
+                            full_raw += piece
+                            if stop_strs and any(
+                                full_raw.endswith(s) or s in full_raw[-(len(piece) + stop_tail):]
+                                for s in stop_strs
+                            ):
+                                finish_reason = "stop"
+                                stopped_early = True
+                                cancel_ev.set()
+                                for s in stop_strs:
+                                    pos = full_raw.find(s)
+                                    if pos != -1:
+                                        trim = len(full_raw) - pos
+                                        if trim <= len(piece):
+                                            piece = piece[:len(piece) - trim]
+                                            events = splitter.feed_text(piece)
+                                        else:
+                                            events = []
+                                        break
+                                else:
+                                    events = splitter.feed_text(piece)
+                                for ev_kind, txt in events:
+                                    yield {"event": "delta", "kind": ev_kind, "text": txt}
+                                break
+                            events = splitter.feed_text(piece)
+
+                        for ev_kind, txt in events:
+                            yield {"event": "delta", "kind": ev_kind, "text": txt}
+
+                        if len(emitted_ids) >= max_tokens:
+                            stopped_early = True
+                            cancel_ev.set()
+                            break
+                    if stopped_early:
+                        break
+            finally:
+                cancel_ev.set()
+                worker.join()
+                spec_res = worker_out.get("res")
+                if spec_res is not None and "committed_tokens" in spec_res:
+                    committed = list(spec_res["committed_tokens"])
+                    self.cached_ids = committed
+                    if len(committed) != len(prompt_ids):
+                        self.cached_logits = None
+                        self.cached_argmax = None
+                elif "error" in worker_out:
+                    try:
+                        self.decoder.reset()
+                        self.draft.reset()
+                    except Exception:
+                        pass
+                    self.cached_ids = []
+                    self.cached_logits = None
+                    self.cached_argmax = None
+
+            if "error" in worker_out:
+                raise worker_out["error"]
+
+            tail = utf8_dec.decode(b"", final=True)
+            if tail:
+                for ev_kind, txt in splitter.feed_text(tail):
+                    yield {"event": "delta", "kind": ev_kind, "text": txt}
+
+            gen_s = max(perf_counter() - gen_start, 1e-9)
+            spec_res = worker_out.get("res") or {}
+            yield {
+                "event": "done",
+                "finish_reason": finish_reason,
+                "prompt_tokens": len(prompt_ids),
+                "prompt_cached": cached_n,
+                "prompt_eval": eval_n,
+                "completion_tokens": len(emitted_ids),
+                "emitted_ids": emitted_ids,
+                "prompt_s": pf_s,
+                "gen_s": gen_s,
+                "speculative_steps": int(spec_res.get("steps", 0)),
+                "speculative_tau": round(float(spec_res.get("tau", 0.0)), 3),
+                "speculative_acc_pct": round(float(spec_res.get("acc_rate_pct", 0.0)), 2),
+            }
 
     def _prefill_with_cache(self, prompt_ids: list[int], need_logits: bool) -> tuple[float, int, int, np.ndarray | None, int | None]:
         """Prefill prompt reusing matching KV prefix when prompt strictly extends cached_ids."""
@@ -220,6 +471,9 @@ class ArcanEngine:
 
     def generate_stream(self, prompt_ids: list[int], params: dict, initial_section: str = "content"):
         """Yield incremental generation chunks and final metrics under the engine lock."""
+        if getattr(self, "draft", None) is not None:
+            yield from self._generate_stream_draft(prompt_ids, params, initial_section=initial_section)
+            return
         max_tokens = int(params.get("max_tokens", 512))
         temperature = float(params.get("temperature", 0.0))
         top_k = int(params.get("top_k", 40))
@@ -362,6 +616,23 @@ def _format_openai_tool_calls(tool_jsons: list[str]) -> list[dict]:
     return calls
 
 
+def _build_timings(info: dict) -> dict:
+    ct = int(info.get("completion_tokens", 0))
+    gen_s = max(float(info.get("gen_s", 0.0)), 1e-9)
+    timings = {
+        "prompt_n": int(info.get("prompt_eval", 0)),
+        "prompt_ms": round(float(info.get("prompt_s", 0.0)) * 1000.0, 2),
+        "predicted_n": ct,
+        "predicted_ms": round(gen_s * 1000.0, 2),
+        "predicted_per_second": round(ct / gen_s, 2) if ct else 0.0,
+    }
+    if "speculative_tau" in info:
+        timings["speculative_steps"] = info["speculative_steps"]
+        timings["speculative_tau"] = info["speculative_tau"]
+        timings["speculative_acc_pct"] = info["speculative_acc_pct"]
+    return timings
+
+
 def _collect_full(engine: ArcanEngine, prompt_ids: list[int], params: dict, initial_section: str = "content") -> dict:
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
@@ -452,6 +723,7 @@ def make_handler(engine: ArcanEngine, api_key: str | None):
                     "status": "ok",
                     "kv_type": engine.kv_type,
                     "kv_cache": engine.decoder.kv_stats(),
+                    "speculative": engine.speculative_info(),
                 })
                 return
             if not self._check_auth():
@@ -476,6 +748,7 @@ def make_handler(engine: ArcanEngine, api_key: str | None):
                     },
                     "kv_type": engine.kv_type,
                     "kv_cache": engine.decoder.kv_stats(),
+                    "speculative": engine.speculative_info(),
                     "total_slots": 1,
                     "chat_template": engine.tokenizer.chat_template,
                     "bos_token": "",
@@ -489,7 +762,7 @@ def make_handler(engine: ArcanEngine, api_key: str | None):
                     "is_processing": engine.lock.locked(),
                 }])
             elif path == "/api/version":
-                self._send_json(HTTPStatus.OK, {"version": "0.5.0-arcan"})
+                self._send_json(HTTPStatus.OK, {"version": "0.32-arcan"})
             elif path == "/api/tags":
                 self._send_json(HTTPStatus.OK, {
                     "models": [{
@@ -500,7 +773,7 @@ def make_handler(engine: ArcanEngine, api_key: str | None):
                             "format": "gguf",
                             "family": "inkling2_loop",
                             "parameter_size": "30B-A1.8B",
-                            "quantization_level": "IQ4_NL",
+                            "quantization_level": engine.quant_label,
                         },
                     }]
                 })
@@ -553,7 +826,7 @@ def make_handler(engine: ArcanEngine, api_key: str | None):
                         "details": {
                             "format": "gguf",
                             "family": "inkling2_loop",
-                            "quantization_level": "IQ4_NL",
+                            "quantization_level": engine.quant_label,
                         },
                     })
                 elif path == "/api/chat":
@@ -564,6 +837,8 @@ def make_handler(engine: ArcanEngine, api_key: str | None):
                     self._handle_anthropic_messages(body)
                 else:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown POST endpoint: {path}"})
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": str(exc), "type": "invalid_request_error"}})
             except Exception as exc:
@@ -581,6 +856,8 @@ def make_handler(engine: ArcanEngine, api_key: str | None):
                 "top_p": body.get("top_p") if body.get("top_p") is not None else opts.get("top_p", 0.95),
                 "min_p": body.get("min_p") if body.get("min_p") is not None else opts.get("min_p", 0.0),
                 "repeat_penalty": body.get("repeat_penalty") if body.get("repeat_penalty") is not None else opts.get("repeat_penalty", 1.0),
+                "presence_penalty": body.get("presence_penalty") if body.get("presence_penalty") is not None else opts.get("presence_penalty", 0.0),
+                "frequency_penalty": body.get("frequency_penalty") if body.get("frequency_penalty") is not None else opts.get("frequency_penalty", 0.0),
                 "stop": stop,
                 "seed": body.get("seed") if body.get("seed") is not None else opts.get("seed"),
             }
@@ -667,13 +944,7 @@ def make_handler(engine: ArcanEngine, api_key: str | None):
                     "total_tokens": pt + ct,
                     "prompt_tokens_details": {"cached_tokens": res["prompt_cached"]},
                 },
-                "timings": {
-                    "prompt_n": res["prompt_eval"],
-                    "prompt_ms": round(res["prompt_s"] * 1000.0, 2),
-                    "predicted_n": ct,
-                    "predicted_ms": round(res["gen_s"] * 1000.0, 2),
-                    "predicted_per_second": round(ct / res["gen_s"], 2) if ct else 0.0,
-                },
+                "timings": _build_timings(res),
             })
 
         def _handle_openai_completions(self, body: dict):
@@ -730,13 +1001,7 @@ def make_handler(engine: ArcanEngine, api_key: str | None):
                             "stop": True,
                             "tokens_evaluated": item["prompt_tokens"],
                             "tokens_predicted": item["completion_tokens"],
-                            "timings": {
-                                "prompt_n": item["prompt_eval"],
-                                "prompt_ms": round(item["prompt_s"] * 1000.0, 2),
-                                "predicted_n": item["completion_tokens"],
-                                "predicted_ms": round(item["gen_s"] * 1000.0, 2),
-                                "predicted_per_second": round(item["completion_tokens"] / item["gen_s"], 2),
-                            },
+                            "timings": _build_timings(item),
                         })
                 return
 
@@ -747,13 +1012,7 @@ def make_handler(engine: ArcanEngine, api_key: str | None):
                 "model": engine.model_name,
                 "tokens_evaluated": res["prompt_tokens"],
                 "tokens_predicted": res["completion_tokens"],
-                "timings": {
-                    "prompt_n": res["prompt_eval"],
-                    "prompt_ms": round(res["prompt_s"] * 1000.0, 2),
-                    "predicted_n": res["completion_tokens"],
-                    "predicted_ms": round(res["gen_s"] * 1000.0, 2),
-                    "predicted_per_second": round(res["completion_tokens"] / res["gen_s"], 2),
-                },
+                "timings": _build_timings(res),
             })
 
         def _handle_ollama_chat(self, body: dict):
@@ -945,8 +1204,15 @@ def make_handler(engine: ArcanEngine, api_key: str | None):
 
 
 def main():
+    env_draft = os.environ.get("INKLING_DFLASH2_DRAFT")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
+    parser.add_argument("--draft", type=Path, default=Path(env_draft) if env_draft else None,
+                        help="Path to DFlash2 draft directory (enables lossless MTP + SAM speculative decoding; or set INKLING_DFLASH2_DRAFT)")
+    parser.add_argument("--draft-wquant", choices=("auto", "q8", "q4"), default=None,
+                        help="DFlash2 draft weight quantization (default: auto = q8 <196k, q4 >=196k)")
+    parser.add_argument("--draft-cbquant", choices=("auto", "bf16", "q8"), default=None,
+                        help="DFlash2 codebook quantization (default: auto = bf16 <196k, q8 >=196k)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--context", type=int, default=32768)
@@ -964,7 +1230,8 @@ def main():
         parser.error("pass --model <path/to/Inkling-2-Mini-IQ4_NL.gguf> or set INKLING_MODEL")
 
     model_name = args.model_name or args.model.stem
-    print(f"Loading Arcan engine ({args.model}, ctx={args.context}, kv={args.kv_type or 'env/q8'})...", flush=True)
+    draft_tag = f", draft={args.draft}" if args.draft else ""
+    print(f"Loading Arcan engine ({args.model}, ctx={args.context}, kv={args.kv_type or 'env/q8'}{draft_tag})...", flush=True)
     t0 = perf_counter()
     engine = ArcanEngine(
         args.model,
@@ -976,8 +1243,14 @@ def main():
         gguf_source=args.gguf_source,
         default_effort=args.reasoning_effort,
         kv_type=args.kv_type,
+        draft_path=args.draft,
+        draft_wquant=args.draft_wquant,
+        draft_cbquant=args.draft_cbquant,
     )
-    print(f"Arcan ready in {perf_counter() - t0:.2f} s. Listening on http://{args.host}:{args.port}", flush=True)
+    spec_tag = ""
+    if engine.draft is not None:
+        spec_tag = f" (DFlash2+SAM: wq={engine.draft.weight_quant}, cbq={engine.draft.cb_quant}, q4_head={int(engine.draft.use_q4_head)})"
+    print(f"Arcan ready in {perf_counter() - t0:.2f} s{spec_tag}. Listening on http://{args.host}:{args.port}", flush=True)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine, args.api_key))
     try:
         server.serve_forever()

@@ -648,7 +648,11 @@ class Decoder:
             self.matrix_handle = bind(lib, "inkling_session_enable_prefill_matrix", [P, I])
             self.begin_handle = bind(lib, "inkling_session_begin_draft", [P])
             self.settle_handle = bind(lib, "inkling_session_settle_draft", [P, I])
+            self.snapshot_size_handle = bind(lib, "inkling_session_snapshot_size", [P, C.POINTER(C.c_uint64)])
+            self.save_state_handle = bind(lib, "inkling_session_save_state", [P, P, C.c_uint64, C.POINTER(I)])
+            self.restore_state_handle = bind(lib, "inkling_session_restore_state", [P, P, C.c_uint64, I])
             weights = upload_model(self.device, model, gguf_source, context, repack_q8, repack_experts, kv_type=self.kv_type)
+            self.weights = weights
             self.logits = self.device.allocate(VOCAB * 4)
             self.argmax_pinned, self.argmax_dev = self.device.allocate_host_mapped(4)
             self.argmax_host = np.empty(1, dtype=np.int32)
@@ -681,8 +685,33 @@ class Decoder:
         check(self.reset_handle(self.handle), "resetting Inkling session")
         self.position = 0
         self.draft_start = None
-        if self.context >= 98304:
+        if self.context >= 196608:
             self._wide_cap = 0
+
+    def snapshot_bytes(self):
+        sz = C.c_uint64(0)
+        check(self.snapshot_size_handle(self.handle, C.byref(sz)), "querying Inkling snapshot size")
+        return int(sz.value)
+
+    def save_state(self, buf=None):
+        need = self.snapshot_bytes()
+        if buf is None or buf.nbytes < need or not buf.flags.c_contiguous:
+            buf = np.empty(need, dtype=np.uint8)
+        pos_out = I(0)
+        check(
+            self.save_state_handle(self.handle, P(buf.ctypes.data), C.c_uint64(buf.nbytes), C.byref(pos_out)),
+            "saving Inkling session state",
+        )
+        return buf, int(pos_out.value)
+
+    def restore_state(self, buf, target_pos):
+        arr = np.ascontiguousarray(buf, dtype=np.uint8)
+        check(
+            self.restore_state_handle(self.handle, P(arr.ctypes.data), C.c_uint64(arr.nbytes), int(target_pos)),
+            "restoring Inkling session state",
+        )
+        self.position = int(target_pos)
+        self.draft_start = None
 
     def reserve_kv(self, tokens):
         if not 0 <= tokens <= self.context:
@@ -766,9 +795,12 @@ class Decoder:
         if not self.prefill_matrix and batch > 32:
             batch = 32
         self.reserve_kv(self.position + len(tokens))
-        if sys.platform == "win32" and batch > 1024 and self._wide_cap < 2048:
+        if sys.platform == "win32" and batch > 256 and self._wide_cap < 2048:
             free_b = self.device.free_bytes()
             if free_b < 650 * 1024 * 1024:
+                print(f"note: clamping prefill batch {batch} -> 256 (free VRAM {free_b // (1024 * 1024)} MiB).", file=sys.stderr, flush=True)
+                batch = 256
+            elif batch > 1024 and free_b < 1400 * 1024 * 1024:
                 print(f"note: clamping prefill batch {batch} -> 1024 (free VRAM {free_b // (1024 * 1024)} MiB).", file=sys.stderr, flush=True)
                 batch = 1024
         if wddm_yield_s is None and sys.platform == "win32":
@@ -785,7 +817,7 @@ class Decoder:
                     eff_batch = 64
                 elif batch > 128 and (self.position >= 131072):
                     eff_batch = 128
-                elif batch > 256 and ((self.context >= 98304) or (self.position >= 49152)):
+                elif batch > 256 and ((self.context >= 196608) or (self.position >= 49152)):
                     eff_batch = 256
                 elif batch > 512 and (self.position >= 32768):
                     eff_batch = 512
@@ -802,7 +834,7 @@ class Decoder:
             result = self.prefill_block(chunk, logits=is_last)
             if not is_last:
                 if adaptive_wddm:
-                    if self.context >= 98304:
+                    if self.context >= 196608 or self.position >= 49152:
                         dt = perf_counter() - t0
                         sleep(max(0.030, 0.15 * dt))
                     elif self.position >= 32768:
@@ -810,11 +842,15 @@ class Decoder:
                         sleep(max(0.010, 0.05 * dt))
                     elif total > 4096:
                         dt = perf_counter() - t0
-                        if dt > 0.15:
+                        if dt > 0.25:
                             sleep(0.005)
                 elif wddm_yield_s and wddm_yield_s > 0.0:
                     sleep(wddm_yield_s)
-        if self.context >= 98304 or (sys.platform == "win32" and self.context >= 32768 and self.position >= 16384):
+        if self.context >= 196608 or (
+            sys.platform == "win32"
+            and self._wide_cap > 256
+            and (self.position >= 49152 or self.device.free_bytes() < 1600 * 1024 * 1024)
+        ):
             self.release_wide()
         return result
 

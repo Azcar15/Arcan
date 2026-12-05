@@ -359,26 +359,26 @@ template<> struct TileCoopRawSelector<Q5KTile16> { using type = Q5KTileCoopRaw; 
 __device__ __forceinline__ IQ4TileCoopRaw load_coop_b(
         const IQ4Tile16 & tile, int r, int half_wave) {
     return {
-        *reinterpret_cast<const uint2 *>(&tile.packed[r][half_wave * 2]),
-        tile.scales[r]
+        inkling_ntload(reinterpret_cast<const uint2 *>(&tile.packed[r][half_wave * 2])),
+        inkling_ntload(&tile.scales[r])
     };
 }
 
 __device__ __forceinline__ NVFP4TileCoopRaw load_coop_b(
         const NVFP4Tile16 & tile, int r, int half_wave) {
     return {
-        *reinterpret_cast<const uint2 *>(&tile.packed[r][half_wave * 2]),
-        tile.scales[r]
+        inkling_ntload(reinterpret_cast<const uint2 *>(&tile.packed[r][half_wave * 2])),
+        inkling_ntload(&tile.scales[r])
     };
 }
 
 __device__ __forceinline__ Q5KTileCoopRaw load_coop_b(
         const Q5KTile16 & tile, int r, int half_wave) {
-    const uint2 m = tile.meta[r];
+    const uint2 m = inkling_ntload(&tile.meta[r]);
     const uint32_t sh = static_cast<uint32_t>(half_wave) * 8u;
     const uint32_t qh_pair = ((m.x >> sh) & 0xFFu) | (((m.x >> (16u + sh)) & 0xFFu) << 8);
     return {
-        *reinterpret_cast<const uint2 *>(&tile.packed[r][half_wave * 2]),
+        inkling_ntload(reinterpret_cast<const uint2 *>(&tile.packed[r][half_wave * 2])),
         qh_pair,
         m.y
     };
@@ -386,7 +386,10 @@ __device__ __forceinline__ Q5KTileCoopRaw load_coop_b(
 
 __device__ __forceinline__ Q8TileHalfRaw load_coop_b(
         const Q8Tile16 & tile, int r, int half_wave) {
-    return load_tile_half(tile, r, half_wave);
+    return {
+        inkling_ntload(reinterpret_cast<const uint4 *>(&tile.values[r][half_wave * 4])),
+        inkling_ntload(&tile.scales[r])
+    };
 }
 
 __device__ __forceinline__ int coop_b_c8_lo(const IQ4TileCoopRaw &, int half_wave) {

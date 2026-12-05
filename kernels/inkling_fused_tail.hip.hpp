@@ -821,7 +821,7 @@ __device__ __forceinline__ bool fused_gate_up_stage(
         const TileQuant * __restrict__ wp = rw + ks;
         const InklingQ8Act * __restrict__ xp = s->input_q8[3] + ks;
         float sum = 0.0f;
-        if constexpr (!is_q8) {
+        {
             auto wA = fused_load_tile_uni<NtMoe>(wp, v_off, s_off);
             auto xA = fused_load_act_vgpr(xp);
             wp += 4; xp += 4;
@@ -844,25 +844,6 @@ __device__ __forceinline__ bool fused_gate_up_stage(
             }
             sum += fused_eval_tile_vgpr(wA, xA);
             sum += fused_eval_tile_vgpr(wB, xB);
-        } else {
-            auto w_cur = fused_load_tile_uni<NtMoe>(wp, v_off, s_off);
-            auto x_cur = fused_load_act_vgpr(xp);
-            #pragma nounroll
-            for (int it = 1; it < 18; ++it) {
-                wp += 4; xp += 4;
-                const auto w_nxt = fused_load_tile_uni<NtMoe>(wp, v_off, s_off);
-                const auto x_nxt = fused_load_act_vgpr(xp);
-#if defined(__HIP_DEVICE_COMPILE__)
-                __builtin_amdgcn_sched_barrier(0);
-#endif
-                sum += fused_eval_tile_vgpr(w_cur, x_cur);
-                w_cur = w_nxt;
-                x_cur = x_nxt;
-#if defined(__HIP_DEVICE_COMPILE__)
-                asm("" : "+v"(v_off), "+v"(s_off));
-#endif
-            }
-            sum += fused_eval_tile_vgpr(w_cur, x_cur);
         }
         smem.gu.partials[buf][is_up][ks][lane] = sum;
         lds_sync();
@@ -915,7 +896,7 @@ __device__ __forceinline__ void fused_down_stage(
     uint32_t v_off = uint32_t(k_half) * uint32_t(sizeof(TileQuant)) + uint32_t(r) * row_stride;
     uint32_t s_off = uint32_t(k_half) * uint32_t(sizeof(TileQuant)) + sc_base + uint32_t(r) * sc_stride;
     float sum = 0.0f;
-    if constexpr (!is_q8) {
+    {
         auto wA = fused_load_tile_uni<NtMoe>(wp, v_off, s_off);
         auto xA = fused_load_act_vgpr(xp);
         wp += 2; xp += 2;
@@ -938,25 +919,6 @@ __device__ __forceinline__ void fused_down_stage(
         }
         sum += fused_eval_tile_vgpr(wA, xA);
         sum += fused_eval_tile_vgpr(wB, xB);
-    } else {
-        auto w_cur = fused_load_tile_uni<NtMoe>(wp, v_off, s_off);
-        auto x_cur = fused_load_act_vgpr(xp);
-        #pragma nounroll
-        for (int it = 1; it < 18; ++it) {
-            wp += 2; xp += 2;
-            const auto w_nxt = fused_load_tile_uni<NtMoe>(wp, v_off, s_off);
-            const auto x_nxt = fused_load_act_vgpr(xp);
-#if defined(__HIP_DEVICE_COMPILE__)
-            __builtin_amdgcn_sched_barrier(0);
-#endif
-            sum += fused_eval_tile_vgpr(w_cur, x_cur);
-            w_cur = w_nxt;
-            x_cur = x_nxt;
-#if defined(__HIP_DEVICE_COMPILE__)
-            asm("" : "+v"(v_off), "+v"(s_off));
-#endif
-        }
-        sum += fused_eval_tile_vgpr(w_cur, x_cur);
     }
     sum += __shfl_xor(sum, 16, 32);
     if (k_half == 0) smem.dn.partials[exp_id][r] = sum * coeff;

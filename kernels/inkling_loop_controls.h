@@ -130,6 +130,29 @@ INKLING_CONTROLS_EXPORT int inkling_loop_apply_wide_f16_ex(
     const void * forget_f16, const float * norm, const float * inv_rms, float * projected,
     float * merged, float * output, void * out_f16, void * stream);
 
+INKLING_CONTROLS_EXPORT int inkling_loop_apply_verify_q8(
+    int tokens, int stage, float eps, const float * input, const float * bank_norm,
+    const float * msg_coeff, const float * msg_partial, const void * down_f16, const void * gain_f16,
+    const void * forget_f16, const float * norm, const float * inv_rms, float * projected,
+    float * merged, float * block_sq, float * output_f32, void * out_q8, void * stream);
+
+INKLING_CONTROLS_EXPORT int inkling_loop_apply_verify_q8_w(
+    int tokens, int stage, float eps, const float * input, const float * bank_norm,
+    const float * msg_coeff, const float * msg_partial, const void * down_f16,
+    const int8_t * gain_q8_q, const void * gain_q8_sc,
+    const int8_t * forget_q8_q, const void * forget_q8_sc,
+    const float * norm, const float * inv_rms, float * projected,
+    float * merged, float * block_sq, float * output_f32, void * out_q8, void * stream);
+
+INKLING_CONTROLS_EXPORT int inkling_loop_apply_verify_q8_w_fused(
+    int tokens, int stage, float eps, const float * input, const float * bank_norm,
+    const float * msg_coeff, const float * msg_partial, const void * down_f16,
+    const int8_t * gain_q8_q, const void * gain_q8_sc,
+    const int8_t * forget_q8_q, const void * forget_q8_sc,
+    const float * norm, const float * inv_rms, float * projected,
+    float * merged, float * block_sq, float * output_f32, void * out_q8,
+    uint32_t * done_counters, void * stream);
+
 #ifdef __cplusplus
 }
 #endif

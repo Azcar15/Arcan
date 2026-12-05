@@ -36,6 +36,8 @@ call "%INKLING_HIPCC%" -O3 -std=c++17 --offload-arch=%INKLING_ARCH% -x hip -shar
 if errorlevel 1 goto failed
 call "%INKLING_HIPCC%" -O3 -std=c++17 --offload-arch=%INKLING_ARCH% -x hip -shared kernels\inkling_decode.hip.cpp kernels\inkling_loop_controls.hip.cpp kernels\inkling_experts.hip.cpp -o build\inkling_decode.dll
 if errorlevel 1 goto failed
+call "%INKLING_HIPCC%" -O3 -std=c++17 --offload-arch=%INKLING_ARCH% -x hip -shared kernels\inkling_dflash2.hip.cpp -o build\inkling_dflash2.dll
+if errorlevel 1 goto failed
 
 if "%~1"=="" goto done
 if not exist "%~1\include\llama.h" goto bad_llama

@@ -560,21 +560,23 @@ __global__ __launch_bounds__(block) void make_msg_coeff_wide(int tokens, const f
     }
 }
 
-template<class W>
+template<class W, bool SmallB = false>
 __global__ __launch_bounds__(block) void project_messages_wide_wmma(int tokens, const float * bank_norm,
         const float * msg_coeff, const float * msg_scale, const W * down, float * msg_partial) {
+    constexpr int NRows = SmallB ? 16 : 32;
+    constexpr int NTiles = SmallB ? 1 : 2;
     const int s = blockIdx.x;
-    const int first = blockIdx.y * 32;
+    const int first = blockIdx.y * NRows;
     const int wave_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int a_lane = lane & 15;
     const int half_wave = lane >> 4;
 
-    alignas(16) __shared__ _Float16 As[32][40];
+    alignas(16) __shared__ _Float16 As[NRows][40];
     alignas(16) __shared__ _Float16 Bs[64][40];
-    __shared__ float coeff_s[32][2];
+    __shared__ float coeff_s[NRows][2];
 
-    if (threadIdx.x < 32) {
+    if (threadIdx.x < NRows) {
         const int t = first + threadIdx.x;
         if (t < tokens) {
             const size_t job = size_t(s) * tokens + t;
@@ -587,9 +589,9 @@ __global__ __launch_bounds__(block) void project_messages_wide_wmma(int tokens, 
     }
     __syncthreads();
 
-    InklingAccumulator acc[2]{};
+    InklingAccumulator acc[NTiles]{};
     for (int k0 = 0; k0 < width; k0 += 32) {
-        for (int idx = threadIdx.x; idx < 32 * 8; idx += block) {
+        for (int idx = threadIdx.x; idx < NRows * 8; idx += block) {
             const int r = idx >> 3;
             const int c4 = idx & 7;
             const int t = first + r;
@@ -624,7 +626,7 @@ __global__ __launch_bounds__(block) void project_messages_wide_wmma(int tokens, 
         for (int kk = 0; kk < 32; kk += 16) {
             const auto b_frag = inkling_load_frag(&Bs[wave_id * 16 + a_lane][kk]);
             #pragma unroll
-            for (int nt = 0; nt < 2; ++nt) {
+            for (int nt = 0; nt < NTiles; ++nt) {
                 const auto a_frag = inkling_load_frag(&As[nt * 16 + a_lane][kk]);
                 acc[nt] = inkling_wmma_mma(a_frag, b_frag, acc[nt]);
             }
@@ -634,7 +636,7 @@ __global__ __launch_bounds__(block) void project_messages_wide_wmma(int tokens, 
 
     const int row = wave_id * 16 + a_lane;
     #pragma unroll
-    for (int nt = 0; nt < 2; ++nt) {
+    for (int nt = 0; nt < NTiles; ++nt) {
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int t = first + nt * 16 + 2 * i + half_wave;
@@ -823,8 +825,8 @@ __global__ __launch_bounds__(256) void project_inputs_wide_wmma_m64_n64(int toke
     const int a_lane = lane & 15;
     const int half_wave = lane >> 4;
 
-    alignas(16) __shared__ _Float16 As[64][32];
-    alignas(16) __shared__ _Float16 Bs[64][32];
+    alignas(16) __shared__ _Float16 As[2][64][32];
+    alignas(16) __shared__ _Float16 Bs[2][64][32];
 
     const size_t in_s_off = SharedIn ? size_t(0) : size_t(s) * tokens;
 
@@ -868,38 +870,38 @@ __global__ __launch_bounds__(256) void project_inputs_wide_wmma_m64_n64(int toke
             a1 = a_base1 ? *reinterpret_cast<const float4 *>(a_base1 + k0) : float4{0.0f, 0.0f, 0.0f, 0.0f};
         }
     };
-    auto store_a_step = [&](const float4 & a0, const float4 & a1, const uint4 & ah) {
+    auto store_a_step = [&](int buf, const float4 & a0, const float4 & a1, const uint4 & ah) {
         if constexpr (InputF16) {
-            *reinterpret_cast<uint4 *>(&As[ah_r][a_col_off_h]) = ah;
+            *reinterpret_cast<uint4 *>(&As[buf][ah_r][a_col_off_h]) = ah;
         } else {
-            *reinterpret_cast<uint2 *>(&As[a_r0][a_col_off0]) = pack_f4_to_h4_lc(a0);
-            *reinterpret_cast<uint2 *>(&As[a_r1][a_col_off1]) = pack_f4_to_h4_lc(a1);
+            *reinterpret_cast<uint2 *>(&As[buf][a_r0][a_col_off0]) = pack_f4_to_h4_lc(a0);
+            *reinterpret_cast<uint2 *>(&As[buf][a_r1][a_col_off1]) = pack_f4_to_h4_lc(a1);
         }
     };
 
     float4 a_cur0{}, a_cur1{};
     uint4 a_curh{};
     load_a_step(0, a_cur0, a_cur1, a_curh);
-    store_a_step(a_cur0, a_cur1, a_curh);
+    store_a_step(0, a_cur0, a_cur1, a_curh);
     if constexpr (std::is_same_v<W, _Float16>) {
         const uint4 b0 = *reinterpret_cast<const uint4 *>(b_base_h);
-        *reinterpret_cast<uint4 *>(&Bs[b_r][b_col_off_h]) = b0;
+        *reinterpret_cast<uint4 *>(&Bs[0][b_r][b_col_off_h]) = b0;
     } else {
         const float4 bf0 = *reinterpret_cast<const float4 *>(bf_base0);
         const float4 bf1 = *reinterpret_cast<const float4 *>(bf_base1);
-        *reinterpret_cast<uint2 *>(&Bs[bf_r0][bf_col_off0]) = pack_f4_to_h4_lc(bf0);
-        *reinterpret_cast<uint2 *>(&Bs[bf_r1][bf_col_off1]) = pack_f4_to_h4_lc(bf1);
+        *reinterpret_cast<uint2 *>(&Bs[0][bf_r0][bf_col_off0]) = pack_f4_to_h4_lc(bf0);
+        *reinterpret_cast<uint2 *>(&Bs[0][bf_r1][bf_col_off1]) = pack_f4_to_h4_lc(bf1);
     }
     lds_sync();
 
     InklingAccumulator acc[2]{};
-    auto compute_k32 = [&]() {
+    auto compute_k32 = [&](int buf) {
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 16) {
-            const auto b_frag = inkling_load_frag_swz32(Bs, wave_m * 16 + a_lane, kk);
+            const auto b_frag = inkling_load_frag_swz32(Bs[buf], wave_m * 16 + a_lane, kk);
             #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
-                const auto a_frag = inkling_load_frag_swz32(As, (wave_n * 2 + nt) * 16 + a_lane, kk);
+                const auto a_frag = inkling_load_frag_swz32(As[buf], (wave_n * 2 + nt) * 16 + a_lane, kk);
                 acc[nt] = inkling_wmma_mma(a_frag, b_frag, acc[nt]);
             }
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -908,30 +910,31 @@ __global__ __launch_bounds__(256) void project_inputs_wide_wmma_m64_n64(int toke
         }
     };
 
+    int buf = 0;
     #pragma nounroll
     for (int k0 = 0; k0 + 32 < width; k0 += 32) {
         const int k_next = k0 + 32;
+        const int nxt = buf ^ 1;
         float4 a_nxt0{}, a_nxt1{};
         uint4 a_nxth{};
         load_a_step(k_next, a_nxt0, a_nxt1, a_nxth);
         if constexpr (std::is_same_v<W, _Float16>) {
             const uint4 b_nxt = *reinterpret_cast<const uint4 *>(b_base_h + k_next);
-            compute_k32();
-            lds_sync();
-            store_a_step(a_nxt0, a_nxt1, a_nxth);
-            *reinterpret_cast<uint4 *>(&Bs[b_r][b_col_off_h]) = b_nxt;
+            compute_k32(buf);
+            store_a_step(nxt, a_nxt0, a_nxt1, a_nxth);
+            *reinterpret_cast<uint4 *>(&Bs[nxt][b_r][b_col_off_h]) = b_nxt;
         } else {
             const float4 bf_nxt0 = *reinterpret_cast<const float4 *>(bf_base0 + k_next);
             const float4 bf_nxt1 = *reinterpret_cast<const float4 *>(bf_base1 + k_next);
-            compute_k32();
-            lds_sync();
-            store_a_step(a_nxt0, a_nxt1, a_nxth);
-            *reinterpret_cast<uint2 *>(&Bs[bf_r0][bf_col_off0]) = pack_f4_to_h4_lc(bf_nxt0);
-            *reinterpret_cast<uint2 *>(&Bs[bf_r1][bf_col_off1]) = pack_f4_to_h4_lc(bf_nxt1);
+            compute_k32(buf);
+            store_a_step(nxt, a_nxt0, a_nxt1, a_nxth);
+            *reinterpret_cast<uint2 *>(&Bs[nxt][bf_r0][bf_col_off0]) = pack_f4_to_h4_lc(bf_nxt0);
+            *reinterpret_cast<uint2 *>(&Bs[nxt][bf_r1][bf_col_off1]) = pack_f4_to_h4_lc(bf_nxt1);
         }
         lds_sync();
+        buf = nxt;
     }
-    compute_k32();
+    compute_k32(buf);
 
     const int row = wave_m * 16 + a_lane;
     #pragma unroll
@@ -947,7 +950,7 @@ __global__ __launch_bounds__(256) void project_inputs_wide_wmma_m64_n64(int toke
     }
 }
 
-template<class W>
+template<class W, bool InputF16 = false>
 __global__ __launch_bounds__(128) void project_inputs_wide_wmma_m32_n32(int tokens, int start,
         const float * __restrict__ input, const float * __restrict__ inv_rms,
         const float * __restrict__ msg_partial, const W * __restrict__ down,
@@ -962,20 +965,27 @@ __global__ __launch_bounds__(128) void project_inputs_wide_wmma_m32_n32(int toke
     const int a_lane = lane & 15;
     const int half_wave = lane >> 4;
 
-    alignas(16) __shared__ _Float16 As[32][32];
-    alignas(16) __shared__ _Float16 Bs[32][32];
+    alignas(16) __shared__ _Float16 As[2][32][32];
+    alignas(16) __shared__ _Float16 Bs[2][32][32];
 
     const int a_c4 = threadIdx.x & 7;
     const int a_r0 = threadIdx.x >> 3;
     const int a_r1 = a_r0 + 16;
     const int t0 = first + a_r0;
     const int t1 = first + a_r1;
-    const float * const a_base0 = (t0 < tokens)
+    const float * const a_base0 = (!InputF16 && t0 < tokens)
         ? (input + (size_t(s) * tokens + t0) * width + a_c4 * 4) : nullptr;
-    const float * const a_base1 = (t1 < tokens)
+    const float * const a_base1 = (!InputF16 && t1 < tokens)
         ? (input + (size_t(s) * tokens + t1) * width + a_c4 * 4) : nullptr;
     const int a_col_off0 = (((a_c4 >> 1) ^ ((a_r0 >> 1) & 3)) << 3) | ((a_c4 & 1) << 2);
     const int a_col_off1 = (((a_c4 >> 1) ^ ((a_r1 >> 1) & 3)) << 3) | ((a_c4 & 1) << 2);
+
+    const int ah_r = threadIdx.x >> 2;
+    const int ah_c8 = threadIdx.x & 3;
+    const int th = first + ah_r;
+    const _Float16 * const a_base_h = (InputF16 && th < tokens)
+        ? (reinterpret_cast<const _Float16 *>(input) + (size_t(s) * tokens + th) * width + ah_c8 * 8) : nullptr;
+    const int a_col_off_h = (ah_c8 ^ ((ah_r >> 1) & 3)) * 8;
 
     const int b_r = threadIdx.x >> 2;
     const int b_c8 = threadIdx.x & 3;
@@ -990,37 +1000,46 @@ __global__ __launch_bounds__(128) void project_inputs_wide_wmma_m32_n32(int toke
     const int bf_col_off0 = (((bf_c4 >> 1) ^ ((bf_r0 >> 1) & 3)) << 3) | ((bf_c4 & 1) << 2);
     const int bf_col_off1 = (((bf_c4 >> 1) ^ ((bf_r1 >> 1) & 3)) << 3) | ((bf_c4 & 1) << 2);
 
-    auto load_a_step = [&](int k0, float4 & a0, float4 & a1) {
-        a0 = a_base0 ? *reinterpret_cast<const float4 *>(a_base0 + k0) : float4{0.0f, 0.0f, 0.0f, 0.0f};
-        a1 = a_base1 ? *reinterpret_cast<const float4 *>(a_base1 + k0) : float4{0.0f, 0.0f, 0.0f, 0.0f};
+    auto load_a_step = [&](int k0, float4 & a0, float4 & a1, uint4 & ah) {
+        if constexpr (InputF16) {
+            ah = a_base_h ? *reinterpret_cast<const uint4 *>(a_base_h + k0) : uint4{0u, 0u, 0u, 0u};
+        } else {
+            a0 = a_base0 ? *reinterpret_cast<const float4 *>(a_base0 + k0) : float4{0.0f, 0.0f, 0.0f, 0.0f};
+            a1 = a_base1 ? *reinterpret_cast<const float4 *>(a_base1 + k0) : float4{0.0f, 0.0f, 0.0f, 0.0f};
+        }
     };
-    auto store_a_step = [&](const float4 & a0, const float4 & a1) {
-        *reinterpret_cast<uint2 *>(&As[a_r0][a_col_off0]) = pack_f4_to_h4_lc(a0);
-        *reinterpret_cast<uint2 *>(&As[a_r1][a_col_off1]) = pack_f4_to_h4_lc(a1);
+    auto store_a_step = [&](int buf, const float4 & a0, const float4 & a1, const uint4 & ah) {
+        if constexpr (InputF16) {
+            *reinterpret_cast<uint4 *>(&As[buf][ah_r][a_col_off_h]) = ah;
+        } else {
+            *reinterpret_cast<uint2 *>(&As[buf][a_r0][a_col_off0]) = pack_f4_to_h4_lc(a0);
+            *reinterpret_cast<uint2 *>(&As[buf][a_r1][a_col_off1]) = pack_f4_to_h4_lc(a1);
+        }
     };
 
     {
-        float4 a0, a1;
-        load_a_step(0, a0, a1);
-        store_a_step(a0, a1);
+        float4 a0{}, a1{};
+        uint4 ah{};
+        load_a_step(0, a0, a1, ah);
+        store_a_step(0, a0, a1, ah);
         if constexpr (std::is_same_v<W, _Float16>) {
             const uint4 b0 = *reinterpret_cast<const uint4 *>(b_base_h);
-            *reinterpret_cast<uint4 *>(&Bs[b_r][b_col_off_h]) = b0;
+            *reinterpret_cast<uint4 *>(&Bs[0][b_r][b_col_off_h]) = b0;
         } else {
             const float4 bf0 = *reinterpret_cast<const float4 *>(bf_base0);
             const float4 bf1 = *reinterpret_cast<const float4 *>(bf_base1);
-            *reinterpret_cast<uint2 *>(&Bs[bf_r0][bf_col_off0]) = pack_f4_to_h4_lc(bf0);
-            *reinterpret_cast<uint2 *>(&Bs[bf_r1][bf_col_off1]) = pack_f4_to_h4_lc(bf1);
+            *reinterpret_cast<uint2 *>(&Bs[0][bf_r0][bf_col_off0]) = pack_f4_to_h4_lc(bf0);
+            *reinterpret_cast<uint2 *>(&Bs[0][bf_r1][bf_col_off1]) = pack_f4_to_h4_lc(bf1);
         }
     }
     lds_sync();
 
     InklingAccumulator acc{};
-    auto compute_k32 = [&]() {
+    auto compute_k32 = [&](int buf) {
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 16) {
-            const auto b_frag = inkling_load_frag_swz32(Bs, wave_m * 16 + a_lane, kk);
-            const auto a_frag = inkling_load_frag_swz32(As, wave_n * 16 + a_lane, kk);
+            const auto b_frag = inkling_load_frag_swz32(Bs[buf], wave_m * 16 + a_lane, kk);
+            const auto a_frag = inkling_load_frag_swz32(As[buf], wave_n * 16 + a_lane, kk);
             acc = inkling_wmma_mma(a_frag, b_frag, acc);
 #if defined(__HIP_DEVICE_COMPILE__)
             __builtin_amdgcn_sched_barrier(0);
@@ -1028,29 +1047,31 @@ __global__ __launch_bounds__(128) void project_inputs_wide_wmma_m32_n32(int toke
         }
     };
 
+    int buf = 0;
     #pragma nounroll
     for (int k0 = 0; k0 + 32 < width; k0 += 32) {
         const int k_next = k0 + 32;
-        float4 a_nxt0, a_nxt1;
-        load_a_step(k_next, a_nxt0, a_nxt1);
+        const int nxt = buf ^ 1;
+        float4 a_nxt0{}, a_nxt1{};
+        uint4 a_nxth{};
+        load_a_step(k_next, a_nxt0, a_nxt1, a_nxth);
         if constexpr (std::is_same_v<W, _Float16>) {
             const uint4 b_nxt = *reinterpret_cast<const uint4 *>(b_base_h + k_next);
-            compute_k32();
-            lds_sync();
-            store_a_step(a_nxt0, a_nxt1);
-            *reinterpret_cast<uint4 *>(&Bs[b_r][b_col_off_h]) = b_nxt;
+            compute_k32(buf);
+            store_a_step(nxt, a_nxt0, a_nxt1, a_nxth);
+            *reinterpret_cast<uint4 *>(&Bs[nxt][b_r][b_col_off_h]) = b_nxt;
         } else {
             const float4 bf_nxt0 = *reinterpret_cast<const float4 *>(bf_base0 + k_next);
             const float4 bf_nxt1 = *reinterpret_cast<const float4 *>(bf_base1 + k_next);
-            compute_k32();
-            lds_sync();
-            store_a_step(a_nxt0, a_nxt1);
-            *reinterpret_cast<uint2 *>(&Bs[bf_r0][bf_col_off0]) = pack_f4_to_h4_lc(bf_nxt0);
-            *reinterpret_cast<uint2 *>(&Bs[bf_r1][bf_col_off1]) = pack_f4_to_h4_lc(bf_nxt1);
+            compute_k32(buf);
+            store_a_step(nxt, a_nxt0, a_nxt1, a_nxth);
+            *reinterpret_cast<uint2 *>(&Bs[nxt][bf_r0][bf_col_off0]) = pack_f4_to_h4_lc(bf_nxt0);
+            *reinterpret_cast<uint2 *>(&Bs[nxt][bf_r1][bf_col_off1]) = pack_f4_to_h4_lc(bf_nxt1);
         }
         lds_sync();
+        buf = nxt;
     }
-    compute_k32();
+    compute_k32(buf);
 
     const int row = m0 + wave_m * 16 + a_lane;
     #pragma unroll
@@ -1315,7 +1336,7 @@ __global__ __launch_bounds__(128) void merge_wide_3ch_f16(int tokens,
     const int row4 = (m0 >> 2) + c4;
     #pragma unroll
     for (int h = 0; h < 2; ++h) {
-        lds_sync();
+        if (h > 0) lds_sync();
         #pragma unroll
         for (int s = 0; s < 3; ++s) {
             #pragma unroll
@@ -1728,6 +1749,49 @@ __global__ __launch_bounds__(256) void norm_output_decode_q8(
         const float * __restrict__ norm, float * __restrict__ out_f32,
         _Float16 * __restrict__ out_f16, InklingQ8Act * __restrict__ out_q8) {
     norm_output_channel_q8_from_sq(start + blockIdx.x, eps, block_sq, merged, norm, out_f32, out_f16, out_q8);
+}
+
+__global__ __launch_bounds__(256) void norm_output_verify_q8(int tokens, int offset, float eps,
+        const float * __restrict__ merged, const float * __restrict__ norm,
+        float * __restrict__ output_f32, InklingQ8Act * __restrict__ out_q8) {
+    const size_t job = size_t(offset) + blockIdx.x;
+    const int tid = threadIdx.x;
+    const int wave_id = tid >> 5; // 0..7
+    const int lane = tid & 31;    // 0..31
+    const float * __restrict__ y = merged + job * width;
+    const float * __restrict__ g = norm + (job / tokens) * width;
+    float * __restrict__ out32 = output_f32 ? (output_f32 + job * width) : nullptr;
+    InklingQ8Act * __restrict__ oq = out_q8 + size_t(blockIdx.x) * (width / 32);
+
+    float buf[9];
+    float sq = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 9; ++k) {
+        const int kb = wave_id + k * 8;
+        const float v = y[kb * 32 + lane];
+        buf[k] = v;
+        sq = fmaf(v, v, sq);
+    }
+    __shared__ float s_red[8];
+    sq = wave_sum_dpp32(sq);
+    if (lane == 0) s_red[wave_id] = sq;
+    lds_sync();
+    __shared__ float s_inv;
+    if (wave_id == 0) {
+        float tot = (lane < 8) ? s_red[lane] : 0.0f;
+        tot = wave_sum_dpp32(tot);
+        if (lane == 0) s_inv = inverse_rms(tot, eps);
+    }
+    lds_sync();
+    const float inv = s_inv;
+    #pragma unroll
+    for (int k = 0; k < 9; ++k) {
+        const int kb = wave_id + k * 8;
+        const int i = kb * 32 + lane;
+        const float val = buf[k] * inv * g[i];
+        if (out32) out32[i] = val;
+        inkling_quantize_wave_q8(val, oq[kb], lane);
+    }
 }
 
 __global__ __launch_bounds__(256) void merge_and_norm_decode_f16(
@@ -2657,9 +2721,14 @@ static int prepare_wide_impl(int tokens, int layers, int use_wmma, const float *
         tokens, bank_norm, query, msg_coeff, msg_scale);
     if (const int error = hipGetLastError()) return error;
     if (msg_partial) {
-        if (use_wmma && tokens > 4) {
-            project_messages_wide_wmma<W><<<dim3(layers * streams, (tokens + 31) / 32), block, 0, stream>>>(
-                tokens, bank_norm, msg_coeff, msg_scale, down, msg_partial);
+        if (use_wmma && tokens >= 4) {
+            if (tokens <= 16) {
+                project_messages_wide_wmma<W, true><<<dim3(layers * streams, 1), block, 0, stream>>>(
+                    tokens, bank_norm, msg_coeff, msg_scale, down, msg_partial);
+            } else {
+                project_messages_wide_wmma<W, false><<<dim3(layers * streams, (tokens + 31) / 32), block, 0, stream>>>(
+                    tokens, bank_norm, msg_coeff, msg_scale, down, msg_partial);
+            }
         } else {
             project_messages_wide_fp32<W><<<dim3(rank / waves, layers * streams, (tokens + 7) / 8), block, 0, stream>>>(
                 tokens, bank_norm, msg_coeff, msg_scale, down, msg_partial);
@@ -2668,25 +2737,30 @@ static int prepare_wide_impl(int tokens, int layers, int use_wmma, const float *
     return hipGetLastError();
 }
 
+template<int MaxB = 8>
 __global__ __launch_bounds__(96) void project_inputs_batch_f16(
         int tokens, int start, const float * __restrict__ input,
         const float * __restrict__ inv_rms, const float * __restrict__ msg_partial,
         const _Float16 * __restrict__ down_f16, float * __restrict__ projected) {
     const int row = blockIdx.x;
     const int s = start + blockIdx.y;
+    const int t_base = int(blockIdx.z) * MaxB;
+    const int t_rem = tokens - t_base;
+    const int t_cnt = (t_rem < MaxB) ? t_rem : MaxB;
+    if (t_cnt <= 0) return;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wave_id = tid >> 5;
     const uint4 * w4 = reinterpret_cast<const uint4 *>(down_f16 + (size_t(s) * rank + row) * 2 * width);
-    float acc[8]{};
+    float acc[MaxB]{};
     #pragma unroll
     for (int iter = 0; iter < 3; ++iter) {
         const int idx = tid + iter * 96;
         const uint4 wv = w4[idx];
         #pragma unroll
-        for (int t = 0; t < 8; ++t) {
-            if (t < tokens) {
-                const float4 * xp = reinterpret_cast<const float4 *>(input + (size_t(s) * tokens + t) * width);
+        for (int t = 0; t < MaxB; ++t) {
+            if (t < t_cnt) {
+                const float4 * xp = reinterpret_cast<const float4 *>(input + (size_t(s) * tokens + (t_base + t)) * width);
                 const float4 x0 = xp[idx * 2 + 0];
                 const float4 x1 = xp[idx * 2 + 1];
                 struct { uint2 lo, hi; } xh{pack_f4_to_h4_lc(x0), pack_f4_to_h4_lc(x1)};
@@ -2696,22 +2770,23 @@ __global__ __launch_bounds__(96) void project_inputs_batch_f16(
             }
         }
     }
-    __shared__ float ws[8][3];
+    __shared__ float ws[MaxB][3];
     #pragma unroll
-    for (int t = 0; t < 8; ++t) {
-        if (t < tokens) {
+    for (int t = 0; t < MaxB; ++t) {
+        if (t < t_cnt) {
             const float v = wave_sum_dpp32(acc[t]);
             if (lane == 0) ws[t][wave_id] = v;
         }
     }
     lds_sync();
-    if (tid < tokens) {
-        const size_t job = size_t(s) * tokens + tid;
+    if (tid < t_cnt) {
+        const size_t job = size_t(s) * tokens + (t_base + tid);
         const float sum = (ws[tid][0] + ws[tid][1]) + ws[tid][2];
         projected[job * rank + row] = fmaf(inv_rms[job], sum, msg_partial[job * rank + row]);
     }
 }
 
+template<int MaxB = 8>
 __global__ __launch_bounds__(256) void merge_batch_f16(
         int tokens, int start, const float * __restrict__ input,
         const float * __restrict__ bank_norm, const float * __restrict__ msg_coeff,
@@ -2724,8 +2799,8 @@ __global__ __launch_bounds__(256) void merge_batch_f16(
     const int sub = tid & 7;
     const int row = kb * 32 + row_in_blk;
 
-    alignas(16) __shared__ _Float16 zs[8][rank];
-    __shared__ float cs[8][2];
+    alignas(16) __shared__ _Float16 zs[MaxB][rank];
+    __shared__ float cs[MaxB][2];
 
     for (int idx = tid; idx < tokens * rank; idx += 256) {
         const int t = idx / rank;
@@ -2745,7 +2820,7 @@ __global__ __launch_bounds__(256) void merge_batch_f16(
     const uint4 f = reinterpret_cast<const uint4 *>(forget_f16 + (size_t(s) * width + row) * rank)[sub];
 
     #pragma unroll
-    for (int t = 0; t < 8; ++t) {
+    for (int t = 0; t < MaxB; ++t) {
         if (t < tokens) {
             const uint4 z = reinterpret_cast<const uint4 *>(zs[t])[sub];
             float gv = fdot2_u4(g, z, 0.0f);
@@ -2797,6 +2872,16 @@ static int apply_wide_impl(int tokens, int stage, int use_wmma, float eps, const
     const bool wmma_active = (use_wmma & 1) && tokens > 4;
     const bool shared_in = ((use_wmma & 2) != 0) && (stage == 0) && wmma_active && (tokens >= 128);
     const bool in_f16 = ((use_wmma & 4) != 0) && wmma_active && (tokens >= 128) && !output && out_f16;
+    static const int lc_m32_s1 = []() {
+    #if defined(_WIN32)
+        char buf[16]{};
+        size_t len = 0;
+        return (getenv_s(&len, buf, sizeof(buf), "INKLING_LC_M32_S1") == 0 && buf[0]) ? std::atoi(buf) : 1;
+    #else
+        const char * env = std::getenv("INKLING_LC_M32_S1");
+        return (env && env[0]) ? std::atoi(env) : 1;
+    #endif
+    }();
     if (wmma_active) {
         if (tokens >= 128) {
             if (shared_in && in_f16) {
@@ -2805,6 +2890,14 @@ static int apply_wide_impl(int tokens, int stage, int use_wmma, float eps, const
             } else if (shared_in) {
                 project_inputs_wide_wmma_m64_n64<W, true, false><<<dim3(channels, 1, (tokens + 63) / 64), 256, 0, stream>>>(
                     tokens, start, input, inv_rms, msg_partial, down, projected);
+            } else if (stage == 1 && lc_m32_s1 > 0) {
+                if (in_f16) {
+                    project_inputs_wide_wmma_m32_n32<W, true><<<dim3(rank / 32, channels, (tokens + 31) / 32), 128, 0, stream>>>(
+                        tokens, start, input, inv_rms, msg_partial, down, projected);
+                } else {
+                    project_inputs_wide_wmma_m32_n32<W, false><<<dim3(rank / 32, channels, (tokens + 31) / 32), 128, 0, stream>>>(
+                        tokens, start, input, inv_rms, msg_partial, down, projected);
+                }
             } else if (in_f16) {
                 project_inputs_wide_wmma_m64_n64<W, false, true><<<dim3(1, channels, (tokens + 63) / 64), 256, 0, stream>>>(
                     tokens, start, input, inv_rms, msg_partial, down, projected);
@@ -3058,6 +3151,552 @@ int inkling_loop_apply_wide_f16(int tokens, int stage, int use_wmma, float eps, 
     return inkling_loop_apply_wide_f16_ex(tokens, stage, use_wmma, eps, input, bank_norm, msg_coeff,
         msg_partial, down_f16, gain_f16, forget_f16, norm, inv_rms, projected, merged, output,
         nullptr, stream_ptr);
+}
+
+__global__ __launch_bounds__(288) void project_inputs_verify_f16(
+        int tokens, int start, const float * __restrict__ input,
+        const float * __restrict__ inv_rms, const float * __restrict__ msg_partial,
+        const _Float16 * __restrict__ down_f16, float * __restrict__ projected) {
+    // 288 threads = 9 waves x 8 dims = 2304 exact -> 1 single uint4 weight load, parallel grid.z=ceil(B/16), 0 spills!
+    const int row = blockIdx.x;
+    const int s = start + blockIdx.y;
+    const int t_base = int(blockIdx.z) * 16;
+    const int t_cnt = min(16, tokens - t_base);
+    if (t_cnt <= 0) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave_id = tid >> 5;
+    const uint4 * w4 = reinterpret_cast<const uint4 *>(down_f16 + (size_t(s) * rank + row) * 2 * width);
+    const uint4 wv = w4[tid];
+    __shared__ float ws[16][9];
+    for (int t = 0; t < t_cnt; ++t) {
+        const float4 * xp = reinterpret_cast<const float4 *>(input + (size_t(s) * tokens + (t_base + t)) * width);
+        const float4 x0 = xp[tid * 2 + 0];
+        const float4 x1 = xp[tid * 2 + 1];
+        struct { uint2 lo, hi; } xh{pack_f4_to_h4_lc(x0), pack_f4_to_h4_lc(x1)};
+        uint4 xv;
+        __builtin_memcpy(&xv, &xh, 16);
+        const float v = wave_sum_dpp32(fdot2_u4(wv, xv, 0.0f));
+        if (lane == 0) ws[t][wave_id] = v;
+    }
+    lds_sync();
+    if (wave_id == 0 && lane < t_cnt) {
+        const size_t job = size_t(s) * tokens + (t_base + lane);
+        const float s0 = (ws[lane][0] + ws[lane][1]) + (ws[lane][2] + ws[lane][3]);
+        const float s1 = (ws[lane][4] + ws[lane][5]) + (ws[lane][6] + ws[lane][7]);
+        projected[job * rank + row] = fmaf(inv_rms[job], (s0 + s1) + ws[lane][8], msg_partial[job * rank + row]);
+    }
+}
+
+__global__ __launch_bounds__(256) void merge_verify_sq_f16(
+        int tokens, int start, const float * __restrict__ input,
+        const float * __restrict__ bank_norm, const float * __restrict__ msg_coeff,
+        const float * __restrict__ projected, const _Float16 * __restrict__ gain_f16,
+        const _Float16 * __restrict__ forget_f16, float * __restrict__ merged,
+        float * __restrict__ block_sq) {
+    const int kb = blockIdx.x;
+    const int ch = blockIdx.y;
+    const int s = start + ch;
+    const int t0 = int(blockIdx.z) * 16;
+    const int t_cnt = min(16, tokens - t0);
+    if (t_cnt <= 0) return;
+    const int tid = threadIdx.x;
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+    const int row_in_blk = tid >> 3;
+    const int sub = tid & 7;
+    const int row = kb * 32 + row_in_blk;
+
+    alignas(16) __shared__ _Float16 zs[16][rank];
+    __shared__ float cs[16][2];
+    __shared__ float s_sq[16][33];
+
+    for (int idx = tid; idx < t_cnt * rank; idx += 256) {
+        const int t = idx / rank;
+        const int c = idx % rank;
+        const size_t job = size_t(s) * tokens + (t0 + t);
+        zs[t][c] = static_cast<_Float16>(projected[job * rank + c]);
+    }
+    if (tid < t_cnt * 2) {
+        const int t = tid >> 1;
+        const int k = tid & 1;
+        const size_t job = size_t(s) * tokens + (t0 + t);
+        cs[t][k] = msg_coeff[job * 2 + k];
+    }
+    lds_sync();
+
+    const uint4 g = reinterpret_cast<const uint4 *>(gain_f16 + (size_t(s) * width + row) * rank)[sub];
+    const uint4 f = reinterpret_cast<const uint4 *>(forget_f16 + (size_t(s) * width + row) * rank)[sub];
+
+    for (int t = 0; t < t_cnt; ++t) {
+        const uint4 z = reinterpret_cast<const uint4 *>(zs[t])[sub];
+        float gv = fdot2_u4(g, z, 0.0f);
+        float fv = fdot2_u4(f, z, 0.0f);
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) {
+            gv += __shfl_xor(gv, d, 32);
+            fv += __shfl_xor(fv, d, 32);
+        }
+        if (sub == 0) {
+            const int tok = t0 + t;
+            const size_t job = size_t(s) * tokens + tok;
+            const size_t i = job * width + row;
+            const float x = input[i];
+            const float * bbase = bank_norm + size_t(tok) * 2 * width + row;
+            const float m = fmaf(cs[t][0], bbase[0], cs[t][1] * bbase[width]);
+            const float y = fmaf(fast_tanh_lc(gv), m, fmaf(-fast_tanh_lc(fv), x, x));
+            merged[i] = y;
+            s_sq[t][row_in_blk] = y * y;
+        }
+    }
+    lds_sync();
+    for (int t = wave_id; t < t_cnt; t += 8) {
+        const float bsq = wave_sum_dpp32(s_sq[t][lane]);
+        if (lane == 0) {
+            const size_t loc_job = size_t(ch) * tokens + (t0 + t);
+            block_sq[loc_job * (width / 32) + kb] = bsq;
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void merge_verify_sq_q8(
+        int tokens, int start, const float * __restrict__ input,
+        const float * __restrict__ bank_norm, const float * __restrict__ msg_coeff,
+        const float * __restrict__ projected,
+        const int8_t * __restrict__ gain_q8_q, const _Float16 * __restrict__ gain_q8_sc,
+        const int8_t * __restrict__ forget_q8_q, const _Float16 * __restrict__ forget_q8_sc,
+        float * __restrict__ merged, float * __restrict__ block_sq) {
+    const int kb = blockIdx.x;
+    const int ch = blockIdx.y;
+    const int s = start + ch;
+    const int t0 = int(blockIdx.z) * 16;
+    const int t_cnt = min(16, tokens - t0);
+    if (t_cnt <= 0) return;
+    const int tid = threadIdx.x;
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+    const int row_in_blk = tid >> 3;
+    const int sub = tid & 7;
+    const int blk32 = sub >> 2;
+    const int row = kb * 32 + row_in_blk;
+
+    alignas(16) __shared__ InklingQ8Act s_zq[16][2];
+    __shared__ float cs[16][2];
+    __shared__ float s_sq[16][33];
+
+    for (int qblk = wave_id; qblk < t_cnt * 2; qblk += 8) {
+        const int t = qblk >> 1;
+        const int b = qblk & 1;
+        const size_t job = size_t(s) * tokens + (t0 + t);
+        const float v = projected[job * rank + b * 32 + lane];
+        inkling_quantize_wave_q8(v, s_zq[t][b], lane);
+    }
+    if (tid < t_cnt * 2) {
+        const int t = tid >> 1;
+        const int k = tid & 1;
+        const size_t job = size_t(s) * tokens + (t0 + t);
+        cs[t][k] = msg_coeff[job * 2 + k];
+    }
+    lds_sync();
+
+    const size_t ridx = size_t(s) * width + row;
+    const uint2 g = reinterpret_cast<const uint2 *>(gain_q8_q + ridx * rank)[sub];
+    const uint2 f = reinterpret_cast<const uint2 *>(forget_q8_q + ridx * rank)[sub];
+    const float gsc = float(gain_q8_sc[ridx * 2 + blk32]);
+    const float fsc = float(forget_q8_sc[ridx * 2 + blk32]);
+    const int q_off = (sub & 3) * 2;
+
+    for (int t = 0; t < t_cnt; ++t) {
+        const uint2 z = *reinterpret_cast<const uint2 *>(&s_zq[t][blk32].q[q_off]);
+        const float zsc = s_zq[t][blk32].scale;
+        const int32_t gd = inkling_sudot4(g.y, z.y, inkling_sudot4(g.x, z.x, 0));
+        const int32_t fd = inkling_sudot4(f.y, z.y, inkling_sudot4(f.x, z.x, 0));
+        float gv = float(gd) * (gsc * zsc);
+        float fv = float(fd) * (fsc * zsc);
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) {
+            gv += __shfl_xor(gv, d, 32);
+            fv += __shfl_xor(fv, d, 32);
+        }
+        if (sub == 0) {
+            const int tok = t0 + t;
+            const size_t job = size_t(s) * tokens + tok;
+            const size_t i = job * width + row;
+            const float x = input[i];
+            const float * bbase = bank_norm + size_t(tok) * 2 * width + row;
+            const float m = fmaf(cs[t][0], bbase[0], cs[t][1] * bbase[width]);
+            const float y = fmaf(fast_tanh_lc(gv), m, fmaf(-fast_tanh_lc(fv), x, x));
+            merged[i] = y;
+            s_sq[t][row_in_blk] = y * y;
+        }
+    }
+    lds_sync();
+    for (int t = wave_id; t < t_cnt; t += 8) {
+        const float bsq = wave_sum_dpp32(s_sq[t][lane]);
+        if (lane == 0) {
+            const size_t loc_job = size_t(ch) * tokens + (t0 + t);
+            block_sq[loc_job * (width / 32) + kb] = bsq;
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void norm_output_verify_q8_from_sq(
+        int tokens, int offset, float eps, const float * __restrict__ merged,
+        const float * __restrict__ block_sq, const float * __restrict__ norm,
+        float * __restrict__ output_f32, InklingQ8Act * __restrict__ out_q8) {
+    // Grid: dim3(9, jobs) -> 9x more blocks on 84 CUs, single pass over merged, zero spills!
+    const int chunk = blockIdx.x;
+    const int loc_job = blockIdx.y;
+    const size_t job = size_t(offset) + loc_job;
+    const int wave_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    __shared__ float s_inv;
+    if (wave_id == 0) {
+        const float * bsq = block_sq + size_t(loc_job) * (width / 32);
+        float s = bsq[lane] + bsq[lane + 32] + (lane < 8 ? bsq[lane + 64] : 0.0f);
+        s = wave_sum_dpp32(s);
+        if (lane == 0) s_inv = inverse_rms(s, eps);
+    }
+    lds_sync();
+    const float inv = s_inv;
+    const int kb = chunk * 8 + wave_id;
+    const int i = kb * 32 + lane;
+    const float * __restrict__ y = merged + job * width;
+    const float * __restrict__ g = norm + (job / tokens) * width;
+    float * __restrict__ out32 = output_f32 ? (output_f32 + job * width) : nullptr;
+    InklingQ8Act * __restrict__ oq = out_q8 + size_t(loc_job) * (width / 32);
+    const float val = y[i] * inv * g[i];
+    if (out32) out32[i] = val;
+    inkling_quantize_wave_q8(val, oq[kb], lane);
+}
+
+int inkling_loop_apply_verify_q8(int tokens, int stage, float eps, const float * input,
+        const float * bank_norm, const float * msg_coeff, const float * msg_partial,
+        const void * down_f16, const void * gain_f16, const void * forget_f16, const float * norm,
+        const float * inv_rms, float * projected, float * merged, float * block_sq,
+        float * output_f32, void * out_q8, void * stream_ptr) {
+    if (tokens < 1 || tokens > 64 || (stage != 0 && stage != 1) || !(eps > 0.0f) || !input ||
+            !bank_norm || !msg_coeff || !msg_partial || !down_f16 || !gain_f16 || !forget_f16 ||
+            !norm || !inv_rms || !projected || !merged || !out_q8) {
+        return hipErrorInvalidValue;
+    }
+    const auto stream = static_cast<hipStream_t>(stream_ptr);
+    const int start = stage ? 3 : 0;
+    const int channels = stage ? 1 : 3;
+    const int jobs = tokens * channels;
+    const int t_chunks = (tokens + 15) / 16;
+    project_inputs_verify_f16<<<dim3(rank, channels, t_chunks), 288, 0, stream>>>(
+        tokens, start, input, inv_rms, msg_partial, static_cast<const _Float16 *>(down_f16), projected);
+    if (const int error = hipGetLastError()) return error;
+    if (block_sq) {
+        merge_verify_sq_f16<<<dim3(width / 32, channels, t_chunks), 256, 0, stream>>>(
+            tokens, start, input, bank_norm, msg_coeff, projected,
+            static_cast<const _Float16 *>(gain_f16), static_cast<const _Float16 *>(forget_f16),
+            merged, block_sq);
+        if (const int error = hipGetLastError()) return error;
+        norm_output_verify_q8_from_sq<<<dim3(9, jobs), 256, 0, stream>>>(
+            tokens, start * tokens, eps, merged, block_sq, norm, output_f32, static_cast<InklingQ8Act *>(out_q8));
+        return hipGetLastError();
+    }
+    if (tokens <= 8) {
+        merge_batch_f16<8><<<dim3(width / 32, channels), 256, 0, stream>>>(
+            tokens, start, input, bank_norm, msg_coeff, projected,
+            static_cast<const _Float16 *>(gain_f16), static_cast<const _Float16 *>(forget_f16), merged);
+    } else if (tokens <= 16) {
+        merge_batch_f16<16><<<dim3(width / 32, channels), 256, 0, stream>>>(
+            tokens, start, input, bank_norm, msg_coeff, projected,
+            static_cast<const _Float16 *>(gain_f16), static_cast<const _Float16 *>(forget_f16), merged);
+    } else {
+        merge_batch_f16<32><<<dim3(width / 32, channels), 256, 0, stream>>>(
+            tokens, start, input, bank_norm, msg_coeff, projected,
+            static_cast<const _Float16 *>(gain_f16), static_cast<const _Float16 *>(forget_f16), merged);
+    }
+    if (const int error = hipGetLastError()) return error;
+    norm_output_verify_q8<<<jobs, 256, 0, stream>>>(
+        tokens, start * tokens, eps, merged, norm, output_f32, static_cast<InklingQ8Act *>(out_q8));
+    return hipGetLastError();
+}
+
+// Single-launch cooperative verify loop control (B <= 16): fuses project + merge_q8 + norm_q8
+// Stage 0: 108 blocks x 256t (fits <=168 resident blks on 84-CU RX 7900 XT! 96x2-row shared-input proj + 108x2-tile shared-zq/bsq merge+norm!)
+// Stage 1:  72 blocks x 256t (64x1-row proj + 72x1-tile merge+norm)
+// Eliminates ALL 192 launches/barriers + ~32 MB merged VRAM round-trips per Verify (0 spills, ~5.9 KB LDS!)
+template<int Stage>
+__global__ __launch_bounds__(256) void loop_apply_verify_q8_fused(
+        int tokens, float eps, const float * __restrict__ input,
+        const float * __restrict__ bank_norm, const float * __restrict__ msg_coeff,
+        const float * __restrict__ msg_partial, const _Float16 * __restrict__ down_f16,
+        const int8_t * __restrict__ gain_q8_q, const _Float16 * __restrict__ gain_q8_sc,
+        const int8_t * __restrict__ forget_q8_q, const _Float16 * __restrict__ forget_q8_sc,
+        const float * __restrict__ norm, const float * __restrict__ inv_rms,
+        float * __restrict__ projected, float * __restrict__ block_sq,
+        float * __restrict__ output_f32, InklingQ8Act * __restrict__ out_q8,
+        uint32_t * __restrict__ done_counters) {
+    constexpr int start = Stage ? 3 : 0;
+    constexpr int grid_blocks = Stage ? 72 : 108;
+    constexpr int tiles_per_block = Stage ? 1 : 2;
+    constexpr int proj_blocks = Stage ? 64 : 96;
+    const int tid = threadIdx.x;
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+
+    union LoopFusedSmem {
+        float proj_red[tiles_per_block][16][8];
+        float mv[tiles_per_block][16][33];
+    };
+    __shared__ LoopFusedSmem smem;
+    alignas(16) __shared__ InklingQ8Act s_zq[16][2];
+    __shared__ float cs[16][2];
+
+    // Phase 1: Project input -> projected[s, t, row] (Stage 0 shares input load across 2 rows/block!)
+    if (int(blockIdx.x) < proj_blocks) {
+        if constexpr (Stage == 0) {
+            const int s = int(blockIdx.x) >> 5;
+            const int row0 = (int(blockIdx.x) & 31) * 2;
+            const int row1 = row0 + 1;
+            const uint4 * w8_0 = reinterpret_cast<const uint4 *>(down_f16 + (size_t(s) * rank + row0) * 2 * width);
+            const uint4 * w8_1 = reinterpret_cast<const uint4 *>(down_f16 + (size_t(s) * rank + row1) * 2 * width);
+            const uint4 w0a = w8_0[tid];
+            const uint4 w0b = w8_1[tid];
+            const uint4 w1a = (tid < 32) ? w8_0[tid + 256] : uint4{0u, 0u, 0u, 0u};
+            const uint4 w1b = (tid < 32) ? w8_1[tid + 256] : uint4{0u, 0u, 0u, 0u};
+            for (int t = 0; t < tokens; ++t) {
+                const float4 * xp = reinterpret_cast<const float4 *>(input + (size_t(s) * tokens + t) * width);
+                uint4 xv0;
+                {
+                    struct { uint2 lo, hi; } xh{pack_f4_to_h4_lc(xp[tid * 2 + 0]), pack_f4_to_h4_lc(xp[tid * 2 + 1])};
+                    __builtin_memcpy(&xv0, &xh, 16);
+                }
+                float d0 = fdot2_u4(w0a, xv0, 0.0f);
+                float d1 = fdot2_u4(w0b, xv0, 0.0f);
+                if (tid < 32) {
+                    struct { uint2 lo, hi; } xh{pack_f4_to_h4_lc(xp[(tid + 256) * 2 + 0]), pack_f4_to_h4_lc(xp[(tid + 256) * 2 + 1])};
+                    uint4 xv1;
+                    __builtin_memcpy(&xv1, &xh, 16);
+                    d0 = fdot2_u4(w1a, xv1, d0);
+                    d1 = fdot2_u4(w1b, xv1, d1);
+                }
+                d0 = wave_sum_dpp32(d0);
+                d1 = wave_sum_dpp32(d1);
+                if (lane == 0) {
+                    smem.proj_red[0][t][wave_id] = d0;
+                    smem.proj_red[1][t][wave_id] = d1;
+                }
+            }
+            lds_sync();
+            if (wave_id == 0 && lane < tokens) {
+                const size_t job = size_t(s) * tokens + lane;
+                const float ir = inv_rms[job];
+                const float tot0 = ((smem.proj_red[0][lane][0] + smem.proj_red[0][lane][1]) + (smem.proj_red[0][lane][2] + smem.proj_red[0][lane][3]))
+                                 + ((smem.proj_red[0][lane][4] + smem.proj_red[0][lane][5]) + (smem.proj_red[0][lane][6] + smem.proj_red[0][lane][7]));
+                const float tot1 = ((smem.proj_red[1][lane][0] + smem.proj_red[1][lane][1]) + (smem.proj_red[1][lane][2] + smem.proj_red[1][lane][3]))
+                                 + ((smem.proj_red[1][lane][4] + smem.proj_red[1][lane][5]) + (smem.proj_red[1][lane][6] + smem.proj_red[1][lane][7]));
+                projected[job * rank + row0] = fmaf(ir, tot0, msg_partial[job * rank + row0]);
+                projected[job * rank + row1] = fmaf(ir, tot1, msg_partial[job * rank + row1]);
+            }
+        } else {
+            const int s = 3;
+            const int row = int(blockIdx.x);
+            const uint4 * w8 = reinterpret_cast<const uint4 *>(down_f16 + (size_t(s) * rank + row) * 2 * width);
+            const uint4 w0 = w8[tid];
+            const uint4 w1 = (tid < 32) ? w8[tid + 256] : uint4{0u, 0u, 0u, 0u};
+            for (int t = 0; t < tokens; ++t) {
+                const float4 * xp = reinterpret_cast<const float4 *>(input + (size_t(s) * tokens + t) * width);
+                uint4 xv0;
+                {
+                    struct { uint2 lo, hi; } xh{pack_f4_to_h4_lc(xp[tid * 2 + 0]), pack_f4_to_h4_lc(xp[tid * 2 + 1])};
+                    __builtin_memcpy(&xv0, &xh, 16);
+                }
+                float dot = fdot2_u4(w0, xv0, 0.0f);
+                if (tid < 32) {
+                    struct { uint2 lo, hi; } xh{pack_f4_to_h4_lc(xp[(tid + 256) * 2 + 0]), pack_f4_to_h4_lc(xp[(tid + 256) * 2 + 1])};
+                    uint4 xv1;
+                    __builtin_memcpy(&xv1, &xh, 16);
+                    dot = fdot2_u4(w1, xv1, dot);
+                }
+                dot = wave_sum_dpp32(dot);
+                if (lane == 0) smem.proj_red[0][t][wave_id] = dot;
+            }
+            lds_sync();
+            if (wave_id == 0 && lane < tokens) {
+                const size_t job = size_t(s) * tokens + lane;
+                const float tot = ((smem.proj_red[0][lane][0] + smem.proj_red[0][lane][1]) + (smem.proj_red[0][lane][2] + smem.proj_red[0][lane][3]))
+                                + ((smem.proj_red[0][lane][4] + smem.proj_red[0][lane][5]) + (smem.proj_red[0][lane][6] + smem.proj_red[0][lane][7]));
+                projected[job * rank + row] = fmaf(inv_rms[job], tot, msg_partial[job * rank + row]);
+            }
+        }
+    }
+
+    if (!inkling_grid_barrier(&done_counters[0], &done_counters[32], uint32_t(grid_blocks))) return;
+
+    // Phase 2: Merge with Q8 gain/forget -> keep merged in smem.mv LDS (ZERO global merged write!) + write block_sq
+    const int blk = int(blockIdx.x);
+    const int ch = (Stage == 0) ? (blk >= 72 ? 2 : (blk >= 36 ? 1 : 0)) : 0;
+    const int kb0 = (Stage == 0) ? ((blk - ch * 36) * 2) : blk;
+    const int s = start + ch;
+    const int row_in_blk = tid >> 3;
+    const int sub = tid & 7;
+    const int blk32 = sub >> 2;
+    const int q_off = (sub & 3) * 2;
+
+    for (int qblk = wave_id; qblk < tokens * 2; qblk += 8) {
+        const int t = qblk >> 1;
+        const int b = qblk & 1;
+        const size_t job = size_t(s) * tokens + t;
+        const float v = inkling_gload(&projected[job * rank + b * 32 + lane]);
+        inkling_quantize_wave_q8(v, s_zq[t][b], lane);
+    }
+    if (tid < tokens * 2) {
+        const int t = tid >> 1;
+        const int k = tid & 1;
+        const size_t job = size_t(s) * tokens + t;
+        cs[t][k] = msg_coeff[job * 2 + k];
+    }
+    lds_sync();
+
+    #pragma unroll
+    for (int ti = 0; ti < tiles_per_block; ++ti) {
+        const int kb = kb0 + ti;
+        const int row = kb * 32 + row_in_blk;
+        const size_t ridx = size_t(s) * width + row;
+        const uint2 g = reinterpret_cast<const uint2 *>(gain_q8_q + ridx * rank)[sub];
+        const uint2 f = reinterpret_cast<const uint2 *>(forget_q8_q + ridx * rank)[sub];
+        const float gsc = float(gain_q8_sc[ridx * 2 + blk32]);
+        const float fsc = float(forget_q8_sc[ridx * 2 + blk32]);
+
+        for (int t = 0; t < tokens; ++t) {
+            const uint2 z = *reinterpret_cast<const uint2 *>(&s_zq[t][blk32].q[q_off]);
+            const float zsc = s_zq[t][blk32].scale;
+            const int32_t gd = inkling_sudot4(g.y, z.y, inkling_sudot4(g.x, z.x, 0));
+            const int32_t fd = inkling_sudot4(f.y, z.y, inkling_sudot4(f.x, z.x, 0));
+            const float gv = wave_sum_dpp8_lc(float(gd) * (gsc * zsc));
+            const float fv = wave_sum_dpp8_lc(float(fd) * (fsc * zsc));
+            if (sub == 0) {
+                const size_t job = size_t(s) * tokens + t;
+                const size_t i = job * width + row;
+                const float x = input[i];
+                const float * bbase = bank_norm + size_t(t) * 2 * width + row;
+                const float m = fmaf(cs[t][0], bbase[0], cs[t][1] * bbase[width]);
+                const float y = fmaf(fast_tanh_lc(gv), m, fmaf(-fast_tanh_lc(fv), x, x));
+                smem.mv[ti][t][row_in_blk] = y;
+            }
+        }
+    }
+    lds_sync();
+    #pragma unroll
+    for (int ti = 0; ti < tiles_per_block; ++ti) {
+        const int kb = kb0 + ti;
+        for (int t = wave_id; t < tokens; t += 8) {
+            const float yv = smem.mv[ti][t][lane];
+            const float bsq = wave_sum_dpp32(yv * yv);
+            if (lane == 0) {
+                const size_t loc_job = size_t(ch) * tokens + t;
+                block_sq[loc_job * (width / 32) + kb] = bsq;
+            }
+        }
+    }
+
+    if (!inkling_grid_barrier(&done_counters[0], &done_counters[32], uint32_t(grid_blocks))) return;
+
+    // Phase 3: RMSNorm + Q8 quantize directly from smem.mv in LDS (0 merged VRAM reads, shared inv across both tiles!)
+    for (int t = wave_id; t < tokens; t += 8) {
+        const size_t loc_job = size_t(ch) * tokens + t;
+        const float * bsq = block_sq + loc_job * (width / 32);
+        float sq = inkling_gload(&bsq[lane]) + inkling_gload(&bsq[lane + 32]);
+        if (lane < 8) sq += inkling_gload(&bsq[lane + 64]);
+        const float inv = inverse_rms(wave_sum_dpp32(sq), eps);
+        #pragma unroll
+        for (int ti = 0; ti < tiles_per_block; ++ti) {
+            const int kb = kb0 + ti;
+            const int i = kb * 32 + lane;
+            const float gw = norm[size_t(s) * width + i];
+            const float val = smem.mv[ti][t][lane] * inv * gw;
+            if (output_f32) output_f32[(size_t(s) * tokens + t) * width + i] = val;
+            inkling_quantize_wave_q8(val, out_q8[loc_job * (width / 32) + kb], lane);
+        }
+    }
+}
+
+static int max_resident_fused_verify_ctrl(int stage) {
+    static int cached[8][2]{};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 8) return 0;
+    int & res = cached[dev][stage ? 1 : 0];
+    if (res > 0) return res;
+    int mps = 0;
+    int b = 0;
+    if (hipDeviceGetAttribute(&mps, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess) return 0;
+    const hipError_t occ = stage
+        ? hipOccupancyMaxActiveBlocksPerMultiprocessor(&b, loop_apply_verify_q8_fused<1>, 256, 0)
+        : hipOccupancyMaxActiveBlocksPerMultiprocessor(&b, loop_apply_verify_q8_fused<0>, 256, 0);
+    if (occ != hipSuccess) return 0;
+    res = mps * b;
+    return res;
+}
+
+int inkling_loop_apply_verify_q8_w(int tokens, int stage, float eps, const float * input,
+        const float * bank_norm, const float * msg_coeff, const float * msg_partial,
+        const void * down_f16, const int8_t * gain_q8_q, const void * gain_q8_sc,
+        const int8_t * forget_q8_q, const void * forget_q8_sc, const float * norm,
+        const float * inv_rms, float * projected, float * merged, float * block_sq,
+        float * output_f32, void * out_q8, void * stream_ptr) {
+    if (tokens < 1 || tokens > 64 || (stage != 0 && stage != 1) || !(eps > 0.0f) || !input ||
+            !bank_norm || !msg_coeff || !msg_partial || !down_f16 || !gain_q8_q || !gain_q8_sc ||
+            !forget_q8_q || !forget_q8_sc || !norm || !inv_rms || !projected || !merged || !block_sq || !out_q8) {
+        return hipErrorInvalidValue;
+    }
+    const auto stream = static_cast<hipStream_t>(stream_ptr);
+    const int start = stage ? 3 : 0;
+    const int channels = stage ? 1 : 3;
+    const int jobs = tokens * channels;
+    const int t_chunks = (tokens + 15) / 16;
+    project_inputs_verify_f16<<<dim3(rank, channels, t_chunks), 288, 0, stream>>>(
+        tokens, start, input, inv_rms, msg_partial, static_cast<const _Float16 *>(down_f16), projected);
+    if (const int error = hipGetLastError()) return error;
+    merge_verify_sq_q8<<<dim3(width / 32, channels, t_chunks), 256, 0, stream>>>(
+        tokens, start, input, bank_norm, msg_coeff, projected,
+        gain_q8_q, static_cast<const _Float16 *>(gain_q8_sc),
+        forget_q8_q, static_cast<const _Float16 *>(forget_q8_sc),
+        merged, block_sq);
+    if (const int error = hipGetLastError()) return error;
+    norm_output_verify_q8_from_sq<<<dim3(9, jobs), 256, 0, stream>>>(
+        tokens, start * tokens, eps, merged, block_sq, norm, output_f32, static_cast<InklingQ8Act *>(out_q8));
+    return hipGetLastError();
+}
+
+int inkling_loop_apply_verify_q8_w_fused(int tokens, int stage, float eps, const float * input,
+        const float * bank_norm, const float * msg_coeff, const float * msg_partial,
+        const void * down_f16, const int8_t * gain_q8_q, const void * gain_q8_sc,
+        const int8_t * forget_q8_q, const void * forget_q8_sc, const float * norm,
+        const float * inv_rms, float * projected, float * merged, float * block_sq,
+        float * output_f32, void * out_q8, uint32_t * done_counters, void * stream_ptr) {
+    if (done_counters && tokens >= 1 && tokens <= 16 && (stage == 0 || stage == 1) && eps > 0.0f &&
+            input && bank_norm && msg_coeff && msg_partial && down_f16 && gain_q8_q && gain_q8_sc &&
+            forget_q8_q && forget_q8_sc && norm && inv_rms && projected && block_sq && out_q8 &&
+            (stage ? 72 : 108) <= max_resident_fused_verify_ctrl(stage)) {
+        const auto stream = static_cast<hipStream_t>(stream_ptr);
+        if (stage) {
+            loop_apply_verify_q8_fused<1><<<72, 256, 0, stream>>>(
+                tokens, eps, input, bank_norm, msg_coeff, msg_partial,
+                static_cast<const _Float16 *>(down_f16),
+                gain_q8_q, static_cast<const _Float16 *>(gain_q8_sc),
+                forget_q8_q, static_cast<const _Float16 *>(forget_q8_sc),
+                norm, inv_rms, projected, block_sq, output_f32,
+                static_cast<InklingQ8Act *>(out_q8), done_counters);
+        } else {
+            loop_apply_verify_q8_fused<0><<<108, 256, 0, stream>>>(
+                tokens, eps, input, bank_norm, msg_coeff, msg_partial,
+                static_cast<const _Float16 *>(down_f16),
+                gain_q8_q, static_cast<const _Float16 *>(gain_q8_sc),
+                forget_q8_q, static_cast<const _Float16 *>(forget_q8_sc),
+                norm, inv_rms, projected, block_sq, output_f32,
+                static_cast<InklingQ8Act *>(out_q8), done_counters);
+        }
+        return hipGetLastError();
+    }
+    return inkling_loop_apply_verify_q8_w(tokens, stage, eps, input, bank_norm, msg_coeff, msg_partial,
+        down_f16, gain_q8_q, gain_q8_sc, forget_q8_q, forget_q8_sc, norm, inv_rms,
+        projected, merged, block_sq, output_f32, out_q8, stream_ptr);
 }
 
 int inkling_loop_prepare_decode_f16(int layers, const float * bank_norm, const void *,

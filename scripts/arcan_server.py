@@ -16,7 +16,7 @@ import uuid
 import numpy as np
 
 from inkling_tokenizer import InklingTokenizer
-from run_inkling import DEFAULT_MODEL, GGUF_SOURCE, HIP_BIN, Decoder
+from run_inkling import DEFAULT_MODEL, DEFAULT_PHOTON, DEFAULT_PHOTON_KEEP_EXACT, GGUF_SOURCE, HIP_BIN, Decoder
 
 
 def _infer_quant_label(model_path: Path) -> str:
@@ -167,6 +167,8 @@ class ArcanEngine:
         gguf_source: Path | None,
         default_effort: float,
         kv_type: str | None = None,
+        photon_path: Path | None = None,
+        photon_keep_exact: str | None = None,
         draft_path: Path | None = None,
         draft_wquant: str | None = None,
         draft_cbquant: str | None = None,
@@ -181,8 +183,13 @@ class ArcanEngine:
         self.lock = threading.Lock()
         self.tokenizer = InklingTokenizer(self.model_path, gguf_source)
         self.stop_ids = set(self.tokenizer.eog_ids)
-        self.decoder = Decoder(self.model_path, context, hip_bin, gguf_source, kv_type=kv_type)
+        self.decoder = Decoder(
+            self.model_path, context, hip_bin, gguf_source,
+            kv_type=kv_type, photon_path=photon_path, photon_keep_exact=photon_keep_exact,
+        )
         self.kv_type = self.decoder.kv_type
+        self.photon_path = self.decoder.photon_path
+        self.photon_keep_exact = sorted(self.decoder.photon_keep_exact)
         self.decoder.use_graph(use_graph)
         self.decoder.use_prefill_matrix(True)
         self.draft = None
@@ -722,6 +729,8 @@ def make_handler(engine: ArcanEngine, api_key: str | None):
                 self._send_json(HTTPStatus.OK, {
                     "status": "ok",
                     "kv_type": engine.kv_type,
+                    "photon": str(engine.photon_path) if engine.photon_path else None,
+                    "photon_keep_exact": engine.photon_keep_exact,
                     "kv_cache": engine.decoder.kv_stats(),
                     "speculative": engine.speculative_info(),
                 })
@@ -762,7 +771,7 @@ def make_handler(engine: ArcanEngine, api_key: str | None):
                     "is_processing": engine.lock.locked(),
                 }])
             elif path == "/api/version":
-                self._send_json(HTTPStatus.OK, {"version": "0.32-arcan"})
+                self._send_json(HTTPStatus.OK, {"version": "0.35-arcan"})
             elif path == "/api/tags":
                 self._send_json(HTTPStatus.OK, {
                     "models": [{
@@ -1218,6 +1227,10 @@ def main():
     parser.add_argument("--context", type=int, default=32768)
     parser.add_argument("--kv-type", choices=("q8", "q4"), default=None,
                         help="KV cache quantization for global layers (default: q8, or INKLING_KV_TYPE)")
+    parser.add_argument("--photon", type=Path, default=DEFAULT_PHOTON,
+                        help="Path to PHOTON Design B .safetensors weights (or set INKLING_PHOTON)")
+    parser.add_argument("--photon-keep-exact", type=str, default=DEFAULT_PHOTON_KEEP_EXACT,
+                        help="Comma-separated global physical layers to keep uncompressed 1:1, e.g. '5,23' (or INKLING_PHOTON_KEEP_EXACT)")
     parser.add_argument("--prefill-batch", type=int, choices=range(1, 2049), default=2048, metavar="1..2048")
     parser.add_argument("--hip-graph", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--model-name", default=None)
@@ -1231,7 +1244,11 @@ def main():
 
     model_name = args.model_name or args.model.stem
     draft_tag = f", draft={args.draft}" if args.draft else ""
-    print(f"Loading Arcan engine ({args.model}, ctx={args.context}, kv={args.kv_type or 'env/q8'}{draft_tag})...", flush=True)
+    photon_tag = (
+        f", photon={args.photon.name}" + (f"[exact={args.photon_keep_exact}]" if args.photon_keep_exact else "")
+        if args.photon else ""
+    )
+    print(f"Loading Arcan engine ({args.model}, ctx={args.context}, kv={args.kv_type or 'env/q8'}{photon_tag}{draft_tag})...", flush=True)
     t0 = perf_counter()
     engine = ArcanEngine(
         args.model,
@@ -1243,6 +1260,8 @@ def main():
         gguf_source=args.gguf_source,
         default_effort=args.reasoning_effort,
         kv_type=args.kv_type,
+        photon_path=args.photon,
+        photon_keep_exact=args.photon_keep_exact,
         draft_path=args.draft,
         draft_wquant=args.draft_wquant,
         draft_cbquant=args.draft_cbquant,

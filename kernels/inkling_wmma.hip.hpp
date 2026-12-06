@@ -73,25 +73,6 @@ __device__ __forceinline__ InklingHalfFragment inkling_load_frag_swz32(
     return frag;
 }
 
-template<int ByteOffset = 0>
-__device__ __forceinline__ InklingHalfFragment inkling_load_frag_lds_off(
-        const _Float16 * ptr0, const _Float16 * ptr1) {
-    uint4 lo, hi;
-#if defined(__HIP_DEVICE_COMPILE__)
-    const uint32_t a0 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr0));
-    const uint32_t a1 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr1));
-    asm volatile("ds_load_b128 %0, %1 offset:%2" : "=v"(lo) : "v"(a0), "i"(ByteOffset) : "memory");
-    asm volatile("ds_load_b128 %0, %1 offset:%2" : "=v"(hi) : "v"(a1), "i"(ByteOffset) : "memory");
-#else
-    lo = *reinterpret_cast<const uint4 *>(reinterpret_cast<const char *>(ptr0) + ByteOffset);
-    hi = *reinterpret_cast<const uint4 *>(reinterpret_cast<const char *>(ptr1) + ByteOffset);
-#endif
-    InklingHalfFragment frag;
-    __builtin_memcpy(&frag, &lo, 16);
-    __builtin_memcpy(reinterpret_cast<char *>(&frag) + 16, &hi, 16);
-    return frag;
-}
-
 __device__ __forceinline__ InklingAccumulator inkling_wmma_mma(
         InklingHalfFragment a, InklingHalfFragment b, InklingAccumulator acc) {
     #if defined(__HIP_DEVICE_COMPILE__)
@@ -312,6 +293,9 @@ __device__ __forceinline__ bool inkling_last_block_arrive(uint32_t * counter, ui
     }
 #if defined(__HIP_DEVICE_COMPILE__)
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    if (is_last != 0u) {
+        asm volatile("buffer_gl0_inv" ::: "memory");
+    }
 #else
     __syncthreads();
 #endif
@@ -321,11 +305,10 @@ __device__ __forceinline__ bool inkling_last_block_arrive(uint32_t * counter, ui
 __device__ __forceinline__ uint32_t inkling_load_gl2_u32(const uint32_t * ptr) {
 #if defined(__HIP_DEVICE_COMPILE__)
     uint32_t v;
-    const uint32_t z = 0;
     asm volatile(
-        "global_load_b32 %0, %1, %2 glc dlc\n\t"
+        "global_load_b32 %0, %1, off glc dlc\n\t"
         "s_waitcnt vmcnt(0)"
-        : "=v"(v) : "v"(z), "s"(ptr));
+        : "=v"(v) : "v"(ptr));
     return v;
 #else
     return *ptr;
@@ -408,6 +391,9 @@ __device__ __forceinline__ bool inkling_grid_barrier(
                     ok = 0u;
                     break;
                 }
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_s_sleep(0);
+#endif
             }
         }
         if constexpr (InvCache) {
@@ -419,6 +405,93 @@ __device__ __forceinline__ bool inkling_grid_barrier(
     }
 #if defined(__HIP_DEVICE_COMPILE__)
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    if constexpr (InvCache) {
+        asm volatile("buffer_gl0_inv" ::: "memory");
+    }
+#else
+    __syncthreads();
+#endif
+    return s_ok != 0u;
+}
+
+template<bool InvCache = true>
+__device__ __forceinline__ bool inkling_prod_cons_barrier(
+        uint32_t * sense, uint32_t expected_producers, bool is_producer, uint32_t next_gen) {
+    __shared__ uint32_t s_ok;
+    if (is_producer) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_waitcnt_vscnt null, 0x0\n\ts_barrier" ::: "memory");
+#else
+        __syncthreads();
+#endif
+        if (threadIdx.x == 0) {
+            uint32_t ok = 1u;
+            const uint32_t old = __hip_atomic_fetch_add(
+                sense, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            if ((old & kInklingBarrierPoison) != 0u) {
+                __hip_atomic_fetch_or(sense, kInklingBarrierPoison, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                ok = 0u;
+            } else if (((old & 0x7fffu) + 1u) == expected_producers) {
+                __hip_atomic_store(sense, next_gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            } else {
+                uint32_t spins = 0u;
+                while (true) {
+                    const uint32_t cur = inkling_load_gl2_u32(sense);
+                    if ((cur & kInklingBarrierPoison) != 0u) {
+                        ok = 0u;
+                        break;
+                    }
+                    if ((cur & 0xffff0000u) == next_gen) break;
+                    if (++spins > kInklingBarrierSpinCap) {
+                        __hip_atomic_fetch_or(sense, kInklingBarrierPoison, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                        ok = 0u;
+                        break;
+                    }
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_s_sleep(0);
+#endif
+                }
+            }
+            if constexpr (InvCache) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#endif
+            }
+            s_ok = ok;
+        }
+    } else {
+        if (threadIdx.x == 0) {
+            uint32_t ok = 1u;
+            uint32_t spins = 0u;
+            while (true) {
+                const uint32_t cur = inkling_load_gl2_u32(sense);
+                if ((cur & kInklingBarrierPoison) != 0u) {
+                    ok = 0u;
+                    break;
+                }
+                if ((cur & 0xffff0000u) == next_gen) break;
+                if (++spins > kInklingBarrierSpinCap) {
+                    __hip_atomic_fetch_or(sense, kInklingBarrierPoison, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    ok = 0u;
+                    break;
+                }
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_s_sleep(0);
+#endif
+            }
+            if constexpr (InvCache) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#endif
+            }
+            s_ok = ok;
+        }
+    }
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    if constexpr (InvCache) {
+        asm volatile("buffer_gl0_inv" ::: "memory");
+    }
 #else
     __syncthreads();
 #endif
@@ -455,6 +528,33 @@ __device__ __forceinline__ T inkling_gload(const T * p) {
         return out;
     } else {
         return *(InklingGlobalPtr<T>)(p);
+    }
+}
+
+template<typename T>
+__device__ __forceinline__ T inkling_gload_gl2(const T * p) {
+    if constexpr (sizeof(T) == 16) {
+        const uint64_t * q = reinterpret_cast<const uint64_t *>(p);
+        const uint64_t a = __hip_atomic_load(q + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const uint64_t b = __hip_atomic_load(q + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        T out;
+        __builtin_memcpy(reinterpret_cast<char *>(&out) + 0, &a, 8);
+        __builtin_memcpy(reinterpret_cast<char *>(&out) + 8, &b, 8);
+        return out;
+    } else if constexpr (sizeof(T) == 8) {
+        const uint64_t a = __hip_atomic_load(
+            reinterpret_cast<const uint64_t *>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        T out;
+        __builtin_memcpy(&out, &a, 8);
+        return out;
+    } else if constexpr (sizeof(T) == 4) {
+        const uint32_t a = __hip_atomic_load(
+            reinterpret_cast<const uint32_t *>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        T out;
+        __builtin_memcpy(&out, &a, 4);
+        return out;
+    } else {
+        return inkling_gload(p);
     }
 }
 
@@ -499,6 +599,8 @@ template<typename T>
 using InklingGlobalPtr = const T *;
 template<typename T>
 __host__ __device__ __forceinline__ T inkling_gload(const T * p) { return *p; }
+template<typename T>
+__host__ __device__ __forceinline__ T inkling_gload_gl2(const T * p) { return *p; }
 template<typename T>
 __host__ __device__ __forceinline__ T inkling_ntload(const T * p) { return *p; }
 template<typename T>

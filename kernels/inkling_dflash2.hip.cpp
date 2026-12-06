@@ -1163,7 +1163,7 @@ __global__ __launch_bounds__(KWaves * 32) void df_gemm_q8_tile16_wmma_kernel(
 
 // 2-M-Tile (32 rows/block) RDNA3 INT8 WMMA Q8Tile16 GEMM (halves xq reads, eliminates 144->72 tail wave on o_proj/down_proj/fc!)
 template<int B, bool ExactB = true, int KWaves = 8>
-__global__ __launch_bounds__(KWaves * 32) void df_gemm_q8_tile16_wmma_m32_kernel(
+__global__ __launch_bounds__(KWaves * 32, 32 / KWaves) void df_gemm_q8_tile16_wmma_m32_kernel(
         DfProjBatch batch, int actual_b = B, const DfStepParams * __restrict__ step = nullptr, int row_off = 0) {
     const int eff_b = ExactB ? B : (step ? max(0, min(B, step->accepted - row_off)) : actual_b);
     if constexpr (!ExactB) {
@@ -1226,9 +1226,6 @@ __global__ __launch_bounds__(KWaves * 32) void df_gemm_q8_tile16_wmma_m32_kernel
             }
             DfI8Frag a_lo, a_hi;
             df_swap_halfwave_i8(x_mine, half_wave, a_lo, a_hi);
-            float sa_arr[n_pairs];
-            #pragma unroll
-            for (int i = 0; i < n_pairs; ++i) sa_arr[i] = __shfl(xs_mine, 2 * i + half_wave, 32);
 
             {
                 DfI8Frag b0_lo, b0_hi;
@@ -1239,10 +1236,19 @@ __global__ __launch_bounds__(KWaves * 32) void df_gemm_q8_tile16_wmma_m32_kernel
                 iacc0 = df_wmma_i8(a_hi, b0_hi, iacc0);
                 #pragma unroll
                 for (int i = 0; i < n_pairs; ++i) {
-                    acc0[i] = fmaf(float(iacc0[i]) * sw0, sa_arr[i], acc0[i]);
+                    const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
+                    acc0[i] = fmaf(float(iacc0[i]) * sw0, sa, acc0[i]);
                 }
             }
+            w0_cur = w0_nxt; ws0_cur = ws0_nxt;
+#if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_sched_barrier(0);
+#endif
             if (has_m1) {
+                float xs_m1 = xs_mine;
+#if defined(__HIP_DEVICE_COMPILE__)
+                asm volatile("" : "+v"(xs_m1));
+#endif
                 DfI8Frag b1_lo, b1_hi;
                 df_swap_halfwave_i8(w1_cur, half_wave, b1_lo, b1_hi);
                 const float sw1 = __half2float(ws1_cur);
@@ -1251,11 +1257,11 @@ __global__ __launch_bounds__(KWaves * 32) void df_gemm_q8_tile16_wmma_m32_kernel
                 iacc1 = df_wmma_i8(a_hi, b1_hi, iacc1);
                 #pragma unroll
                 for (int i = 0; i < n_pairs; ++i) {
-                    acc1[i] = fmaf(float(iacc1[i]) * sw1, sa_arr[i], acc1[i]);
+                    const float sa = __shfl(xs_m1, 2 * i + half_wave, 32);
+                    acc1[i] = fmaf(float(iacc1[i]) * sw1, sa, acc1[i]);
                 }
+                w1_cur = w1_nxt; ws1_cur = ws1_nxt;
             }
-            w0_cur = w0_nxt; ws0_cur = ws0_nxt;
-            if (has_m1) { w1_cur = w1_nxt; ws1_cur = ws1_nxt; }
         }
     }
 
@@ -1826,13 +1832,20 @@ __global__ __launch_bounds__(BlockSize == 16 ? 128 : (BlockSize == 12 ? 96 : 64)
     constexpr int kThreads = (BlockSize == 16) ? 128 : ((BlockSize == 12) ? 96 : 64);
     constexpr int kQRows = 4 * BlockSize;      // 32, 48, or 64
     constexpr int kRowStride = kThreads >> 4;  // 4, 6, or 8
-    const int ctx_end = step ? step->ctx_end : ctx_end_imm;
-    const int ctx_valid = step ? step->ctx_valid : ctx_valid_imm;
-    const int start_pos = step ? step->draft_start_pos : start_pos_imm;
+    auto df_rfl = [](int v) -> int {
+#if defined(__HIP_DEVICE_COMPILE__)
+        return __builtin_amdgcn_readfirstlane(v);
+#else
+        return v;
+#endif
+    };
+    const int ctx_end = df_rfl(step ? step->ctx_end : ctx_end_imm);
+    const int ctx_valid = df_rfl(step ? step->ctx_valid : ctx_valid_imm);
+    const int start_pos = df_rfl(step ? step->draft_start_pos : start_pos_imm);
     const int kv_head = blockIdx.x;    // 0..7
     const int split_id = blockIdx.y;   // 0..15
     const int tid = threadIdx.x;       // 0..63 or 0..95
-    const int wave_id = tid >> 5;      // 0..1 or 0..2
+    const int wave_id = df_rfl(tid >> 5);      // 0..1 or 0..2
     const int lane = tid & 31;
     const int a_lane = lane & 15;      // 0..15
     const int half_wave = lane >> 4;   // 0..1
@@ -1845,11 +1858,11 @@ __global__ __launch_bounds__(BlockSize == 16 ? 128 : (BlockSize == 12 ? 96 : 64)
     const int q_pos = start_pos + t;
     const int min_vis_t = max(ctx_end - ctx_valid, q_pos - df_window + 1);
 
-    const int ring_first = max(ctx_end - ctx_valid, start_pos - df_window + 1);
-    const int ring_len = max(0, ctx_end - ring_first);
-    const int chunk = (ring_len + df_attn_splits - 1) / df_attn_splits;
-    const int k_start = ring_first + split_id * chunk;
-    const int k_end = min(ctx_end, k_start + chunk);
+    const int ring_first = df_rfl(max(ctx_end - ctx_valid, start_pos - df_window + 1));
+    const int ring_len = df_rfl(max(0, ctx_end - ring_first));
+    const int chunk = df_rfl((ring_len + df_attn_splits - 1) / df_attn_splits);
+    const int k_start = df_rfl(ring_first + split_id * chunk);
+    const int k_end = df_rfl(min(ctx_end, k_start + chunk));
     const bool do_self = (split_id == df_attn_splits - 1);
 
     // Union LDS: Qs (8-16 KB) reused for Ks+Vs_T (16 KB exact!) -> 4 blk/WGP (2x occupancy!), 0 Qs LDS reads in KV loop!
@@ -1942,40 +1955,46 @@ __global__ __launch_bounds__(BlockSize == 16 ? 128 : (BlockSize == 12 ? 96 : 64)
         }
     };
 
-    const int r2_base = (tid >> 4) * 2;
     constexpr int kVStride = kRowStride * 2; // 8 (B=8), 12 (B=12), or 16 (B=16)
     #pragma nounroll
-    for (int tile_pos = k_start; tile_pos < k_end; tile_pos += 32) {
-        const int tile_cnt = min(32, k_end - tile_pos);
+    for (int tile_pos = k_start; tile_pos < k_end; tile_pos = df_rfl(tile_pos + 32)) {
+        const int tile_cnt = df_rfl(min(32, k_end - tile_pos));
+        uint32_t tid_l = threadIdx.x;
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("" : "+v"(tid_l));
+#endif
+        const int c16_l = int(tid_l) & 15;
+        const int r_base_l = int(tid_l) >> 4;
+        const int r2_base_l = r_base_l * 2;
         // ALL kThreads participate in loading K and V (100% wave util on B=8/12/16!)
         #pragma nounroll
-        for (int kr = r_base; kr < 32; kr += kRowStride) {
+        for (int kr = r_base_l; kr < 32; kr += kRowStride) {
             uint4 kv{0u, 0u, 0u, 0u};
             if (kr < tile_cnt) {
                 const int slot = (tile_pos + kr) & (df_window - 1);
                 kv = df_ntload_u4(reinterpret_cast<const uint4 *>(
-                    ring_k + (size_t(slot) * df_kv_heads + kv_head) * df_head_dim + c16 * 8));
+                    ring_k + (size_t(slot) * df_kv_heads + kv_head) * df_head_dim + c16_l * 8));
             }
-            *reinterpret_cast<uint4 *>(&smem.kv.Ks[kr][(c16 ^ (kr & 7)) * 8]) = kv;
+            *reinterpret_cast<uint4 *>(&smem.kv.Ks[kr][(c16_l ^ (kr & 7)) * 8]) = kv;
         }
         #pragma nounroll
-        for (int r0 = r2_base; r0 < 32; r0 += kVStride) {
+        for (int r0 = r2_base_l; r0 < 32; r0 += kVStride) {
             _Float16 v0h[8]{}, v1h[8]{};
             if (r0 < tile_cnt) {
                 const int s0 = (tile_pos + r0) & (df_window - 1);
                 const uint4 vu0 = df_ntload_u4(reinterpret_cast<const uint4 *>(
-                    ring_v + (size_t(s0) * df_kv_heads + kv_head) * df_head_dim + c16 * 8));
+                    ring_v + (size_t(s0) * df_kv_heads + kv_head) * df_head_dim + c16_l * 8));
                 __builtin_memcpy(v0h, &vu0, 16);
             }
             if (r0 + 1 < tile_cnt) {
                 const int s1 = (tile_pos + r0 + 1) & (df_window - 1);
                 const uint4 vu1 = df_ntload_u4(reinterpret_cast<const uint4 *>(
-                    ring_v + (size_t(s1) * df_kv_heads + kv_head) * df_head_dim + c16 * 8));
+                    ring_v + (size_t(s1) * df_kv_heads + kv_head) * df_head_dim + c16_l * 8));
                 __builtin_memcpy(v1h, &vu1, 16);
             }
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                const int d = c16 * 8 + j;
+                const int d = c16_l * 8 + j;
                 const int swz = ((d >> 3) ^ (d >> 1)) & 3;
                 const int vc = (((r0 >> 3) ^ swz) * 8) + (r0 & 7);
                 const DfHalf2 p2{v0h[j], v1h[j]};
@@ -2014,31 +2033,38 @@ __global__ __launch_bounds__(BlockSize == 16 ? 128 : (BlockSize == 12 ? 96 : 64)
 
     // Bidirectional BlockSize-token block self-attention (BlockSize <= 16 -> 1 single 16-key WMMA pass!)
     if (do_self) {
+        uint32_t tid_s = threadIdx.x;
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("" : "+v"(tid_s));
+#endif
+        const int c16_s = int(tid_s) & 15;
+        const int r_base_s = int(tid_s) >> 4;
+        const int r2_base_s = r_base_s * 2;
         #pragma nounroll
-        for (int kr = r_base; kr < 16; kr += kRowStride) {
+        for (int kr = r_base_s; kr < 16; kr += kRowStride) {
             uint4 kv{0u, 0u, 0u, 0u};
             if (kr < BlockSize) {
                 kv = *reinterpret_cast<const uint4 *>(
-                    blk_k + (size_t(kr) * df_kv_heads + kv_head) * df_head_dim + c16 * 8);
+                    blk_k + (size_t(kr) * df_kv_heads + kv_head) * df_head_dim + c16_s * 8);
             }
-            *reinterpret_cast<uint4 *>(&smem.kv.Ks[kr][(c16 ^ (kr & 7)) * 8]) = kv;
+            *reinterpret_cast<uint4 *>(&smem.kv.Ks[kr][(c16_s ^ (kr & 7)) * 8]) = kv;
         }
         #pragma nounroll
-        for (int r0 = r2_base; r0 < 16; r0 += kVStride) {
+        for (int r0 = r2_base_s; r0 < 16; r0 += kVStride) {
             _Float16 v0h[8]{}, v1h[8]{};
             if (r0 < BlockSize) {
                 const uint4 vu0 = *reinterpret_cast<const uint4 *>(
-                    blk_v + (size_t(r0) * df_kv_heads + kv_head) * df_head_dim + c16 * 8);
+                    blk_v + (size_t(r0) * df_kv_heads + kv_head) * df_head_dim + c16_s * 8);
                 __builtin_memcpy(v0h, &vu0, 16);
             }
             if (r0 + 1 < BlockSize) {
                 const uint4 vu1 = *reinterpret_cast<const uint4 *>(
-                    blk_v + (size_t(r0 + 1) * df_kv_heads + kv_head) * df_head_dim + c16 * 8);
+                    blk_v + (size_t(r0 + 1) * df_kv_heads + kv_head) * df_head_dim + c16_s * 8);
                 __builtin_memcpy(v1h, &vu1, 16);
             }
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                const int d = c16 * 8 + j;
+                const int d = c16_s * 8 + j;
                 const int swz = ((d >> 3) ^ (d >> 1)) & 3;
                 const int vc = (((r0 >> 3) ^ swz) * 8) + (r0 & 7);
                 const DfHalf2 p2{v0h[j], v1h[j]};

@@ -822,6 +822,7 @@ __global__ __launch_bounds__(block) void verify_commit_conv_history_step(
     const int col4 = blockIdx.x * block + threadIdx.x;
     if (col4 >= width / 4) return;
     const int keep = count < 3 ? count : 3;
+    if (int(blockIdx.y) >= keep) return;
     const int t = count - keep + blockIdx.y;
     const int pos = position + t;
     reinterpret_cast<float4 *>(history + (pos % 3) * width)[col4] =
@@ -845,7 +846,7 @@ __global__ __launch_bounds__(256) void verify_attn_post_conv_72(
     const bool is_tree = (step != nullptr) && (step->is_tree != 0);
     const bool do_undo = (undo_base != nullptr) && (dstart >= 0);
 
-    __shared__ float s_r[19][32];
+    __shared__ float s_r[verify_max_b + 3][32];
     if (wave_id < 3) {
         const int abs_p = position - 3 + wave_id;
         s_r[wave_id][lane] = (abs_p >= 0) ? history[size_t(abs_p % 3) * width + c] : 0.0f;
@@ -900,7 +901,7 @@ __global__ __launch_bounds__(256) void verify_moe_combine_post_conv_72(
     const bool is_tree = (step != nullptr) && (step->is_tree != 0);
     const bool do_undo = (undo_base != nullptr) && (dstart >= 0);
 
-    __shared__ float s_r[19][32];
+    __shared__ float s_r[verify_max_b + 3][32];
     if (wave_id < 3) {
         const int abs_p = position - 3 + wave_id;
         s_r[wave_id][lane] = (abs_p >= 0) ? history[size_t(abs_p % 3) * width + c] : 0.0f;
@@ -1400,7 +1401,7 @@ __global__ __launch_bounds__(KWaves * 32) void gemm_q8_tile16_verify_wmma(Verify
 //   - Doubles VMEM weight ILP (2 Q8Tile16 tiles in flight per wave) & eliminates W_o's 144->72 tail wave!
 //   - KWaves=4 preserves exact KSplit=4 FP32 summation order; KWaves=8 (256t) saturates W_o in 1 single 72-block wave!
 template<bool NonTemporal = true, int KWaves = 4>
-__global__ __launch_bounds__(KWaves * 32) void gemm_q8_tile16_verify_wmma_m32(VerifyProjBatch batch, int actual_b) {
+__global__ __launch_bounds__(KWaves * 32, 32 / KWaves) void gemm_q8_tile16_verify_wmma_m32(VerifyProjBatch batch, int actual_b) {
     int bid = blockIdx.x;
     int op_idx = 0;
     while (op_idx + 1 < batch.count) {
@@ -1456,12 +1457,6 @@ __global__ __launch_bounds__(KWaves * 32) void gemm_q8_tile16_verify_wmma_m32(Ve
             InklingI8Fragment a_lo, a_hi;
             verify_swap_halfwave_i8(x_mine, half_wave, a_lo, a_hi);
 
-            float sa_arr[8];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                sa_arr[i] = __shfl(xs_mine, 2 * i + half_wave, 32);
-            }
-
             {
                 InklingI8Fragment b0_lo, b0_hi;
                 verify_swap_halfwave_i8(w0_cur, half_wave, b0_lo, b0_hi);
@@ -1471,10 +1466,19 @@ __global__ __launch_bounds__(KWaves * 32) void gemm_q8_tile16_verify_wmma_m32(Ve
                 iacc0 = inkling_wmma_i8(a_hi, b0_hi, iacc0);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    acc0[i] = fmaf(float(iacc0[i]) * sw0, sa_arr[i], acc0[i]);
+                    const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
+                    acc0[i] = fmaf(float(iacc0[i]) * sw0, sa, acc0[i]);
                 }
             }
+            w0_cur = w0_nxt; ws0_cur = ws0_nxt;
+#if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_sched_barrier(0);
+#endif
             if (has_m1) {
+                float xs_m1 = xs_mine;
+#if defined(__HIP_DEVICE_COMPILE__)
+                asm volatile("" : "+v"(xs_m1));
+#endif
                 InklingI8Fragment b1_lo, b1_hi;
                 verify_swap_halfwave_i8(w1_cur, half_wave, b1_lo, b1_hi);
                 const float sw1 = __half2float(ws1_cur);
@@ -1483,11 +1487,11 @@ __global__ __launch_bounds__(KWaves * 32) void gemm_q8_tile16_verify_wmma_m32(Ve
                 iacc1 = inkling_wmma_i8(a_hi, b1_hi, iacc1);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    acc1[i] = fmaf(float(iacc1[i]) * sw1, sa_arr[i], acc1[i]);
+                    const float sa = __shfl(xs_m1, 2 * i + half_wave, 32);
+                    acc1[i] = fmaf(float(iacc1[i]) * sw1, sa, acc1[i]);
                 }
+                w1_cur = w1_nxt; ws1_cur = ws1_nxt;
             }
-            w0_cur = w0_nxt; ws0_cur = ws0_nxt;
-            if (has_m1) { w1_cur = w1_nxt; ws1_cur = ws1_nxt; }
         }
     }
 
@@ -1634,7 +1638,7 @@ template<int KvKind, bool Local>
 __global__ __launch_bounds__(256) void verify_attend_split_k(
         const WideScratch * __restrict__ ws, VerifyAuxScratch * __restrict__ va,
         const float * __restrict__ bias, Slot slot, const VerifyStep * __restrict__ step,
-        int pos_imm, int count, int n_splits) {
+        int pos_imm, int count, int n_splits, PhotonFarSlot photon = {}) {
     const int base_pos = step ? step->position : pos_imm;
     const int head = blockIdx.x;          // 0..23 (1 Q head per block -> ~60 VGPRs, Occ=16, Priv=0!)
     const int kv_head = head / 3;         // 0..7 (3 GQA heads hit L2/L3 together!)
@@ -1648,10 +1652,38 @@ __global__ __launch_bounds__(256) void verify_attend_split_k(
     const int hist_first = Local ? max(0, base_pos - window + 1) : 0;
     const int hist_len = max(0, base_pos - hist_first);
 
-    const int chunk = (hist_len + n_splits - 1) / n_splits;
-    const int k_start = hist_first + split_id * chunk;
-    const int k_end = min(base_pos, k_start + chunk);
-    const bool do_self = (split_id == n_splits - 1);
+    bool is_far_split = false;
+    int k_start, k_end;
+    bool do_self = (split_id == n_splits - 1);
+    if (!Local && photon.chunk_size > 0) {
+        const int far_end_raw = max(0, base_pos - window + 1) & ~255;
+        const int far_slots = far_end_raw >> photon.chunk_shift;
+        if (far_slots > 0 && n_splits >= 2) {
+            const int n_near_splits = max(1, min(n_splits - 1, (n_splits <= 4) ? 1 : ((n_splits <= 8) ? 2 : 4)));
+            const int n_far_splits = n_splits - n_near_splits;
+            if (split_id < n_far_splits) {
+                is_far_split = true;
+                const int chunk = (far_slots + n_far_splits - 1) / n_far_splits;
+                k_start = split_id * chunk;
+                k_end = min(far_slots, k_start + chunk);
+                do_self = false;
+            } else {
+                const int near_sp = split_id - n_far_splits;
+                const int near_len = max(0, base_pos - far_end_raw);
+                const int chunk = (near_len + n_near_splits - 1) / n_near_splits;
+                k_start = far_end_raw + near_sp * chunk;
+                k_end = min(base_pos, k_start + chunk);
+            }
+        } else {
+            const int chunk = (hist_len + n_splits - 1) / n_splits;
+            k_start = hist_first + split_id * chunk;
+            k_end = min(base_pos, k_start + chunk);
+        }
+    } else {
+        const int chunk = (hist_len + n_splits - 1) / n_splits;
+        k_start = hist_first + split_id * chunk;
+        k_end = min(base_pos, k_start + chunk);
+    }
 
     const int t_idx = int(blockIdx.z) * 8 + wave_id;
     const bool active_q = (t_idx < count);
@@ -1674,13 +1706,18 @@ __global__ __launch_bounds__(256) void verify_attend_split_k(
         q_sc_log2 = va->q_sc[t][head] * log2e;
         r_val = *reinterpret_cast<const float2 *>(&va->r_f32[t][head][d_sub * 2]);
         sink_raw = ws->sink[t][head];
-        far_mask_log2 = __half2float(__float2half_rn(-sink_raw)) * log2e;
+        far_mask_log2 = (is_far_split && photon.coarse_bias != nullptr)
+            ? ((photon.coarse_bias[head] - sink_raw) * log2e)
+            : (__half2float(__float2half_rn(-sink_raw)) * log2e);
     }
 
     constexpr int TILE = (KvKind == kv_kind_q4) ? 64 : 32;
     alignas(16) __shared__ VerifyAttnSmem<KvKind> smem;
 
-    const int p_toks = (KvKind == kv_kind_q8) ? kv_q8_slot_page_tokens(slot.capacity) : 2048;
+    const int src_cap = is_far_split ? photon.far_capacity : slot.capacity;
+    char * const * src_k_pages = is_far_split ? photon.k_pages : slot.k_pages;
+    char * const * src_v_pages = is_far_split ? photon.v_pages : slot.v_pages;
+    const int p_toks = (KvKind == kv_kind_q8) ? kv_q8_slot_page_tokens(src_cap) : 2048;
     const size_t q8_sc_off = size_t(p_toks) * kv_width;
 
     auto update_online16 = [&](float sc, const float vf[16], float vsc, bool valid) {
@@ -1716,9 +1753,9 @@ __global__ __launch_bounds__(256) void verify_attend_split_k(
             const int tk = threadIdx.x >> 2;
             const int sub4 = threadIdx.x & 3;
             if (tk < tile_cnt) {
-                const int row_i = wrap_q8_row(tile_pos + tk, slot.capacity);
-                const char * kp = slot.k_pages[uint32_t(row_i) >> 11];
-                const char * vp = slot.v_pages[uint32_t(row_i) >> 11];
+                const int row_i = wrap_q8_row(tile_pos + tk, src_cap);
+                const char * kp = src_k_pages[uint32_t(row_i) >> 11];
+                const char * vp = src_v_pages[uint32_t(row_i) >> 11];
                 const int in_page = row_i & 2047;
                 const size_t off_b = (size_t(in_page) * kv_heads + kv_head) * 64 + size_t(sub4) * 16;
                 *reinterpret_cast<uint4 *>(&smem.k[tk][sub4 * 8]) =
@@ -1733,9 +1770,9 @@ __global__ __launch_bounds__(256) void verify_attend_split_k(
             const int tk = threadIdx.x >> 3;
             const int sub8 = threadIdx.x & 7;
             if (tk < tile_cnt) {
-                const int row_i = wrap_q8_row(tile_pos + tk, slot.capacity);
-                const char * kp = slot.k_pages[uint32_t(row_i) >> 11];
-                const char * vp = slot.v_pages[uint32_t(row_i) >> 11];
+                const int row_i = wrap_q8_row(tile_pos + tk, src_cap);
+                const char * kp = src_k_pages[uint32_t(row_i) >> 11];
+                const char * vp = src_v_pages[uint32_t(row_i) >> 11];
                 const int in_page = row_i & 2047;
                 const size_t off_b = (size_t(in_page) * kv_heads + kv_head) * 128 + size_t(sub8) * 16;
                 *reinterpret_cast<uint4 *>(&smem.k[tk][sub8 * 4]) =
@@ -1767,7 +1804,7 @@ __global__ __launch_bounds__(256) void verify_attend_split_k(
         lds_sync();
 
         if (active_q) {
-            const bool tile_all_far = (!Local) && (base_pos - (tile_pos + tile_cnt - 1) >= window);
+            const bool tile_all_far = is_far_split || ((!Local) && (base_pos - (tile_pos + tile_cnt - 1) >= window));
             if (tile_all_far) {
                 for (int tk = sub_k; tk < tile_cnt; tk += 4) {
                     if constexpr (KvKind == kv_kind_q4) {
@@ -2031,7 +2068,7 @@ __global__ __launch_bounds__((MaxB > 16) ? 192 : ((MaxB > 8) ? 96 : 64))
 void verify_attend_wmma_q8(
         const WideScratch * __restrict__ ws, VerifyAuxScratch * __restrict__ va,
         const float * __restrict__ bias, Slot slot, const VerifyStep * __restrict__ step,
-        int pos_imm, int count, int n_splits) {
+        int pos_imm, int count, int n_splits, PhotonFarSlot photon = {}) {
     constexpr int NumWaves = (MaxB > 16) ? 6 : ((MaxB > 8) ? 3 : 2);
     constexpr int BlockThreads = NumWaves * 32;
     constexpr int LoadThreads = (MaxB > 16) ? 128 : 64;
@@ -2059,6 +2096,8 @@ void verify_attend_wmma_q8(
 
     const int hist_first = Local ? max(0, base_pos + t_base - window + 1) : 0;
     const int hist_len = max(0, base_pos - hist_first);
+    bool is_far_split = false;
+    bool do_self = (split_id == n_splits - 1);
     int k_start, k_end;
     if constexpr (Local) {
         if (hist_len >= 512) {
@@ -2072,6 +2111,35 @@ void verify_attend_wmma_q8(
             k_start = hist_first + split_id * raw_chunk;
             k_end = min(base_pos, k_start + raw_chunk);
         }
+    } else if (photon.chunk_size > 0) {
+        const int far_end_raw = max(0, base_pos - window + 1) & ~255;
+        const int far_slots = far_end_raw >> photon.chunk_shift;
+        if (far_slots > 0 && n_splits >= 2) {
+            const int n_near_splits = max(1, min(n_splits - 1, (n_splits <= 4) ? 1 : ((n_splits <= 8) ? 2 : 4)));
+            const int n_far_splits = n_splits - n_near_splits;
+            if (split_id < n_far_splits) {
+                is_far_split = true;
+                do_self = false;
+                const int total_tiles = far_slots >> 5;
+                const int ts0 = (split_id * total_tiles) / n_far_splits;
+                const int ts1 = ((split_id + 1) * total_tiles) / n_far_splits;
+                k_start = ts0 * 32;
+                k_end = ts1 * 32;
+            } else {
+                const int near_sp = split_id - n_far_splits;
+                const int near_len = max(0, base_pos - far_end_raw);
+                const int total_tiles = (near_len + 31) >> 5;
+                const int ts0 = (near_sp * total_tiles) / n_near_splits;
+                const int ts1 = ((near_sp + 1) * total_tiles) / n_near_splits;
+                k_start = far_end_raw + ts0 * 32;
+                k_end = min(base_pos, far_end_raw + ts1 * 32);
+            }
+        } else {
+            const int raw_chunk = (hist_len + n_splits - 1) / n_splits;
+            const int chunk = (hist_len >= 512) ? ((raw_chunk + 31) & ~31) : raw_chunk;
+            k_start = hist_first + split_id * chunk;
+            k_end = min(base_pos, k_start + chunk);
+        }
     } else {
         // Exact 32-key aligned chunks preserve 2048-page alignment (glob_fast_page=true) at 256k!
         const int raw_chunk = (hist_len + n_splits - 1) / n_splits;
@@ -2079,7 +2147,6 @@ void verify_attend_wmma_q8(
         k_start = hist_first + split_id * chunk;
         k_end = min(base_pos, k_start + chunk);
     }
-    const bool do_self = (split_id == n_splits - 1);
 
     if (k_start >= k_end && !do_self) {
         if (active_q && half_wave == 0) {
@@ -2114,7 +2181,9 @@ void verify_attend_wmma_q8(
         }
         qsc = va->q_sc[t_safe][head] * log2e;
         sink_raw = ws->sink[t_safe][head];
-        far_mask_log2 = __half2float(__float2half_rn(-sink_raw)) * log2e;
+        far_mask_log2 = (is_far_split && photon.coarse_bias != nullptr)
+            ? ((photon.coarse_bias[head] - sink_raw) * log2e)
+            : (__half2float(__float2half_rn(-sink_raw)) * log2e);
     }
 
     float max_score2 = -INFINITY;
@@ -2133,7 +2202,10 @@ void verify_attend_wmma_q8(
     };
     alignas(16) __shared__ VerifyWmmaQ8Smem smem;
 
-    const int p_toks = kv_q8_slot_page_tokens(slot.capacity);
+    const int src_cap = is_far_split ? photon.far_capacity : slot.capacity;
+    char * const * src_k_pages = is_far_split ? photon.k_pages : slot.k_pages;
+    char * const * src_v_pages = is_far_split ? photon.v_pages : slot.v_pages;
+    const int p_toks = kv_q8_slot_page_tokens(src_cap);
     const size_t q8_sc_off = size_t(p_toks) * kv_width;
     const int c16 = tid & 7;
     const int kr_base = tid >> 3;
@@ -2347,12 +2419,13 @@ void verify_attend_wmma_q8(
     for (int ti = n_tiles - 1; ti >= 0; --ti) {
         const int tile_pos = k_start + ti * 32;
         const int tile_cnt = min(32, k_end - tile_pos);
-        const bool tile_all_far = (!Local) && ((base_pos + t_base) - (tile_pos + tile_cnt - 1) >= window);
-        const bool glob_fast_page = (!Local) && ((tile_pos & 2047) + tile_cnt <= 2048);
+        const bool tile_all_far = is_far_split || ((!Local) && ((base_pos + t_base) - (tile_pos + tile_cnt - 1) >= window));
+        const int tile_row0 = (!Local) ? wrap_q8_row(tile_pos, src_cap) : 0;
+        const bool glob_fast_page = (!Local) && ((tile_row0 & 2047) + tile_cnt <= 2048);
         const char * const tile_kp = Local ? loc_kp
-            : (glob_fast_page ? inkling_uniform_ptr(slot.k_pages[uint32_t(tile_pos) >> 11]) : nullptr);
+            : (glob_fast_page ? inkling_uniform_ptr(src_k_pages[uint32_t(tile_row0) >> 11]) : nullptr);
         const char * const tile_vp = Local ? loc_vp
-            : (glob_fast_page ? inkling_uniform_ptr(slot.v_pages[uint32_t(tile_pos) >> 11]) : nullptr);
+            : (glob_fast_page ? inkling_uniform_ptr(src_v_pages[uint32_t(tile_row0) >> 11]) : nullptr);
 
         auto resolve_k = [&](int r, const char *& kp_out, int & ip_out) {
             if constexpr (Local) {
@@ -2363,11 +2436,11 @@ void verify_attend_wmma_q8(
                 }
             } else if (glob_fast_page) {
                 kp_out = tile_kp;
-                ip_out = (tile_pos + r) & 2047;
+                ip_out = (tile_row0 & 2047) + r;
                 return;
             }
-            const int row_i = wrap_q8_row(tile_pos + r, slot.capacity);
-            kp_out = slot.k_pages[uint32_t(row_i) >> 11];
+            const int row_i = wrap_q8_row(tile_pos + r, src_cap);
+            kp_out = src_k_pages[uint32_t(row_i) >> 11];
             ip_out = row_i & 2047;
         };
         auto resolve_v = [&](int r, const char *& vp_out, int & ip_out) {
@@ -2379,11 +2452,11 @@ void verify_attend_wmma_q8(
                 }
             } else if (glob_fast_page) {
                 vp_out = tile_vp;
-                ip_out = (tile_pos + r) & 2047;
+                ip_out = (tile_row0 & 2047) + r;
                 return;
             }
-            const int row_i = wrap_q8_row(tile_pos + r, slot.capacity);
-            vp_out = slot.v_pages[uint32_t(row_i) >> 11];
+            const int row_i = wrap_q8_row(tile_pos + r, src_cap);
+            vp_out = src_v_pages[uint32_t(row_i) >> 11];
             ip_out = row_i & 2047;
         };
 
@@ -3000,26 +3073,28 @@ __global__ __launch_bounds__(512) void verify_route_and_group(
     }
 }
 
-// Single-launch Q8 Router GEMM + Last-Block-Arrive Top-8 + 4-Bin Grouping for count <= 16!
-// 64 blocks x 512 threads (16 waves):
+// Single-launch Q8 Router GEMM + Last-Block-Arrive Top-8 + 4-Bin Grouping!
+// Specialized by MaxB (16 -> 4.6 KB LDS & 320t = 0 idle waves, 6 blk/WGP; 64 -> 16.9 KB LDS & 512t, 6 blk/WGP):
 //   - 2 experts/block (waves 0..4 = exp0, waves 5..9 = exp1) -> ZERO tail wave on 84 CUs, 2x fewer atomics!
 //   - Unrolled-by-2 token loop overlaps va->q8_in loads with sudot4!
-//   - Last block uses ALL 16 waves (1 wave/token -> 1 SINGLE top-8 pass for ALL B <= 16)!
-__global__ __launch_bounds__(512) void verify_router_q8_fused(
+//   - Last block runs Top-8 across all waves (10 waves for B<=16, 16 waves for B<=64)!
+template<int MaxB = verify_max_b, int BlockThreads = 512>
+__global__ __launch_bounds__(BlockThreads) void verify_router_q8_fused(
         const int8_t * __restrict__ router_q8_q, const __half * __restrict__ router_q8_sc,
         const float * __restrict__ bias, VerifyAuxScratch * __restrict__ va, int count) {
     const int exp0 = blockIdx.x * 2;   // 0, 2, ..., 126
-    const int tid = threadIdx.x;       // 0..511 (16 waves)
-    const int wave_id = tid >> 5;      // 0..15
+    const int tid = threadIdx.x;
+    const int wave_id = tid >> 5;
     const int lane = tid & 31;         // 0..31
     constexpr int k_blocks = width / 32; // 72
+    constexpr int n_waves = BlockThreads >> 5;
     constexpr float log2e = 1.4426950408889634f;
 
     union RouterFusedSmem {
-        float part[2][16][5];
+        float part[2][MaxB][5];
         struct {
             int32_t exp_cnt[128];
-            int32_t exp_jobs[128][16];
+            uint16_t exp_jobs[128][MaxB];
             uint32_t bin_cnt[4];
             uint32_t bin_off[4];
         } grp;
@@ -3085,10 +3160,12 @@ __global__ __launch_bounds__(512) void verify_router_q8_fused(
         }
     }
     lds_sync();
-    if (wave_id < 2 && lane < count) {
-        const float s0 = (smem.part[wave_id][lane][0] + smem.part[wave_id][lane][1])
-                       + (smem.part[wave_id][lane][2] + smem.part[wave_id][lane][3]);
-        va->router_logits[lane][exp0 + wave_id] = s0 + smem.part[wave_id][lane][4];
+    if (wave_id < 2) {
+        for (int t = lane; t < count; t += 32) {
+            const float s0 = (smem.part[wave_id][t][0] + smem.part[wave_id][t][1])
+                           + (smem.part[wave_id][t][2] + smem.part[wave_id][t][3]);
+            va->router_logits[t][exp0 + wave_id] = s0 + smem.part[wave_id][t][4];
+        }
     }
 
     if (!inkling_last_block_arrive(&va->router_done, 64u)) return;
@@ -3097,8 +3174,7 @@ __global__ __launch_bounds__(512) void verify_router_q8_fused(
     if (tid < 4) smem.grp.bin_cnt[tid] = 0;
     lds_sync();
 
-    if (wave_id < count) {
-        const int t = wave_id;
+    for (int t = wave_id; t < count; t += n_waves) {
         const float * lg = va->router_logits[t];
         const float l0 = inkling_gload(lg + lane);
         const float l1 = inkling_gload(lg + lane + 32);
@@ -3140,7 +3216,7 @@ __global__ __launch_bounds__(512) void verify_router_q8_fused(
             const int job = t * 8 + lane;
             va->route_weights[job] = my_p * (8.0f / (total + 1e-20f));
             const int slot = atomicAdd(&smem.grp.exp_cnt[my_e], 1);
-            smem.grp.exp_jobs[my_e][slot] = job;
+            smem.grp.exp_jobs[my_e][slot] = static_cast<uint16_t>(job);
         }
     }
     lds_sync();
@@ -3170,7 +3246,7 @@ __global__ __launch_bounds__(512) void verify_router_q8_fused(
         const uint32_t gi = smem.grp.bin_off[my_bin] + my_slot;
         va->groups[gi].expert = tid;
         va->groups[gi].count = my_cnt;
-        for (int j = 0; j < my_cnt; ++j) va->groups[gi].jobs[j] = smem.grp.exp_jobs[tid][j];
+        for (int j = 0; j < my_cnt; ++j) va->groups[gi].jobs[j] = int(smem.grp.exp_jobs[tid][j]);
     }
 }
 
@@ -3247,7 +3323,7 @@ __global__ __launch_bounds__(256) void verify_moe_gate_up_hybrid(
         const VerifyExpertGroup & g = va->groups[gi];
         const int expert = readfirst_dec_i(g.expert);
         const int cnt = readfirst_dec_i(g.count);
-        const float gs = (is_nvfp4 && gate_up_scale) ? gate_up_scale[expert] : 1.0f;
+        const float gs = (is_nvfp4 && gate_up_scale) ? readfirst_dec_f(gate_up_scale[expert]) : 1.0f;
 
         if (cnt <= 4) {
             const TileQuant * __restrict__ wp =
@@ -3579,7 +3655,7 @@ __global__ __launch_bounds__(128) void verify_moe_down_hybrid(
         const VerifyExpertGroup & g = va->groups[gi];
         const int expert = readfirst_dec_i(g.expert);
         const int cnt = readfirst_dec_i(g.count);
-        const float ds = (is_nvfp4 && down_scale) ? down_scale[expert] : 1.0f;
+        const float ds = (is_nvfp4 && down_scale) ? readfirst_dec_f(down_scale[expert]) : 1.0f;
 
         if (cnt <= 4) {
             const TileQuant * __restrict__ wp =
@@ -3594,37 +3670,27 @@ __global__ __launch_bounds__(128) void verify_moe_down_hybrid(
                 const InklingQ8Act * __restrict__ xp0 = va->hidden_q8 + size_t(j0) * k_blocks + ks;
                 auto wA = fused_load_tile_uni<NtMoe>(wp, v_off_sc, s_off_sc);
                 wp += 4;
-                auto wB = fused_load_tile_uni<NtMoe>(wp, v_off_sc, s_off_sc);
-                wp += 4;
                 auto x0_cur = fused_load_act_vgpr(xp0);
                 #pragma nounroll
-                for (int it = 0; it < 7; ++it) {
-                    const auto wC = fused_load_tile_uni<NtMoe>(wp, v_off_sc, s_off_sc);
+                for (int it = 0; it < 8; ++it) {
+                    const auto wB = fused_load_tile_uni<NtMoe>(wp, v_off_sc, s_off_sc);
                     wp += 4; xp0 += 4;
                     const auto x0_nxt = fused_load_act_vgpr(xp0);
 #if defined(__HIP_DEVICE_COMPILE__)
                     __builtin_amdgcn_sched_barrier(0);
 #endif
                     sum[0] += fused_eval_tile_vgpr(wA, x0_cur);
-                    wA = wB; wB = wC; x0_cur = x0_nxt;
+                    wA = wB; x0_cur = x0_nxt;
                 }
-                xp0 += 4;
-                const auto x0_last = fused_load_act_vgpr(xp0);
-#if defined(__HIP_DEVICE_COMPILE__)
-                __builtin_amdgcn_sched_barrier(0);
-#endif
                 sum[0] += fused_eval_tile_vgpr(wA, x0_cur);
-                sum[0] += fused_eval_tile_vgpr(wB, x0_last);
             } else if (cnt == 2) {
                 const InklingQ8Act * __restrict__ xp0 = va->hidden_q8 + size_t(j0) * k_blocks + ks;
                 const InklingQ8Act * __restrict__ xp1 = va->hidden_q8 + size_t(j1) * k_blocks + ks;
                 auto wA = fused_load_tile_uni<NtMoe>(wp, v_off_sc, s_off_sc);
                 wp += 4;
-                auto wB = fused_load_tile_uni<NtMoe>(wp, v_off_sc, s_off_sc);
-                wp += 4;
                 #pragma nounroll
-                for (int it = 0; it < 7; ++it) {
-                    const auto wC = fused_load_tile_uni<NtMoe>(wp, v_off_sc, s_off_sc);
+                for (int it = 0; it < 8; ++it) {
+                    const auto wB = fused_load_tile_uni<NtMoe>(wp, v_off_sc, s_off_sc);
                     wp += 4;
                     const auto x0 = fused_load_act_vgpr(xp0);
                     const auto x1 = fused_load_act_vgpr(xp1);
@@ -3635,20 +3701,12 @@ __global__ __launch_bounds__(128) void verify_moe_down_hybrid(
                     const auto u = verify_unpack_tile(wA);
                     sum[0] += verify_eval_unpacked_vgpr(u, x0);
                     sum[1] += verify_eval_unpacked_vgpr(u, x1);
-                    wA = wB; wB = wC;
+                    wA = wB;
                 }
                 {
                     const auto x0 = fused_load_act_vgpr(xp0);
                     const auto x1 = fused_load_act_vgpr(xp1);
-                    xp0 += 4; xp1 += 4;
                     const auto u = verify_unpack_tile(wA);
-                    sum[0] += verify_eval_unpacked_vgpr(u, x0);
-                    sum[1] += verify_eval_unpacked_vgpr(u, x1);
-                }
-                {
-                    const auto x0 = fused_load_act_vgpr(xp0);
-                    const auto x1 = fused_load_act_vgpr(xp1);
-                    const auto u = verify_unpack_tile(wB);
                     sum[0] += verify_eval_unpacked_vgpr(u, x0);
                     sum[1] += verify_eval_unpacked_vgpr(u, x1);
                 }
@@ -3659,11 +3717,9 @@ __global__ __launch_bounds__(128) void verify_moe_down_hybrid(
                 const InklingQ8Act * __restrict__ xp3 = va->hidden_q8 + size_t(j3) * k_blocks + ks;
                 auto wA = fused_load_tile_uni<NtMoe>(wp, v_off_sc, s_off_sc);
                 wp += 4;
-                auto wB = fused_load_tile_uni<NtMoe>(wp, v_off_sc, s_off_sc);
-                wp += 4;
                 #pragma nounroll
-                for (int it = 0; it < 7; ++it) {
-                    const auto wC = fused_load_tile_uni<NtMoe>(wp, v_off_sc, s_off_sc);
+                for (int it = 0; it < 8; ++it) {
+                    const auto wB = fused_load_tile_uni<NtMoe>(wp, v_off_sc, s_off_sc);
                     wp += 4;
 #if defined(__HIP_DEVICE_COMPILE__)
                     __builtin_amdgcn_sched_barrier(0);
@@ -3674,18 +3730,10 @@ __global__ __launch_bounds__(128) void verify_moe_down_hybrid(
                     sum[2] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp2));
                     if (cnt == 4) sum[3] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp3));
                     xp0 += 4; xp1 += 4; xp2 += 4; xp3 += 4;
-                    wA = wB; wB = wC;
+                    wA = wB;
                 }
                 {
                     const auto u = verify_unpack_tile(wA);
-                    sum[0] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp0));
-                    sum[1] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp1));
-                    sum[2] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp2));
-                    if (cnt == 4) sum[3] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp3));
-                    xp0 += 4; xp1 += 4; xp2 += 4; xp3 += 4;
-                }
-                {
-                    const auto u = verify_unpack_tile(wB);
                     sum[0] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp0));
                     sum[1] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp1));
                     sum[2] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp2));
@@ -3717,13 +3765,11 @@ __global__ __launch_bounds__(128) void verify_moe_down_hybrid(
                     float acc[NTiles][8]{};
                     auto wA = verify_load_wmma_tile<TileQuant, NtMoe>(wp, v_off_w, s_off_w);
                     wp += 4;
-                    auto wB = verify_load_wmma_tile<TileQuant, NtMoe>(wp, v_off_w, s_off_w);
-                    wp += 4;
                     #pragma nounroll
                     for (int it = 0; it < 9; ++it) {
-                        decltype(wA) wC{};
-                        if (it < 7) {
-                            wC = verify_load_wmma_tile<TileQuant, NtMoe>(wp, v_off_w, s_off_w);
+                        decltype(wA) wB{};
+                        if (it < 8) {
+                            wB = verify_load_wmma_tile<TileQuant, NtMoe>(wp, v_off_w, s_off_w);
                             wp += 4;
                         }
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -3821,7 +3867,7 @@ __global__ __launch_bounds__(128) void verify_moe_down_hybrid(
                                 }
                             }
                         }
-                        wA = wB; wB = wC;
+                        wA = wB;
                     }
 
                     #pragma unroll

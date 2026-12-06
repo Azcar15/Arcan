@@ -3,8 +3,10 @@
 import argparse
 import codecs
 import ctypes as C
+import json
 import os
 from pathlib import Path
+import struct
 import sys
 from time import perf_counter, sleep
 
@@ -12,6 +14,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL = Path(os.environ["INKLING_MODEL"]) if os.environ.get("INKLING_MODEL") else None
+DEFAULT_PHOTON = Path(os.environ["INKLING_PHOTON"]) if os.environ.get("INKLING_PHOTON") else None
+DEFAULT_PHOTON_KEEP_EXACT = os.environ.get("INKLING_PHOTON_KEEP_EXACT", "")
 DEFAULT_REF = Path(os.environ["INKLING_REF_DIR"]) if os.environ.get("INKLING_REF_DIR") else (ROOT / "build" / "llama-ref")
 GGUF_SOURCE = Path(os.environ["INKLING_GGUF_SOURCE"]) if os.environ.get("INKLING_GGUF_SOURCE") else None
 HIP_BIN = Path(os.environ.get("HIP_PATH", r"C:\Program Files\AMD\ROCm\6.2").rstrip("\\/")) / "bin"
@@ -25,6 +29,23 @@ def parse_kv_type(kv_type=None):
     if raw not in KV_TYPE_MAP:
         raise ValueError(f"unsupported kv_type {kv_type!r} (expected 'q8' or 'q4')")
     return KV_TYPE_MAP[raw]
+
+
+def parse_photon_keep_exact(spec=None):
+    if spec is None:
+        spec = DEFAULT_PHOTON_KEEP_EXACT
+    if isinstance(spec, (set, frozenset, list, tuple)):
+        vals = [int(x) for x in spec]
+    else:
+        raw = str(spec).strip().lower()
+        if not raw or raw == "none":
+            return frozenset()
+        vals = [int(tok.strip()) for tok in raw.split(",") if tok.strip()]
+    valid = {5, 11, 17, 23}
+    bad = [v for v in vals if v not in valid]
+    if bad:
+        raise ValueError(f"unsupported photon_keep_exact layer(s) {bad} (expected subset of {sorted(valid)})")
+    return frozenset(vals)
 
 
 def bind(module, name, args, result=I):
@@ -199,7 +220,11 @@ class LayerWeights(C.Structure):
         "k_conv", "v_conv", "attn_conv", "ffn_conv", "router", "router_bias", "gate_up", "down",
         "gate_up_scale", "down_scale",
         "ctrl_gain", "ctrl_forget", "ctrl_norm",
-    )] + [("expert_quant", I), ("windowed", I)]
+    )] + [("expert_quant", I), ("windowed", I)] + [(name, P) for name in (
+        "photon_k_norm", "photon_k_bias", "photon_k_proj",
+        "photon_v_norm", "photon_v_bias", "photon_v_proj",
+        "photon_coarse_bias",
+    )] + [("photon_chunk_size", I), ("photon_diag", I)]
 
 
 class Weights(C.Structure):
@@ -282,7 +307,67 @@ class WeightArena:
             uploader(ptr)
 
 
-def upload_model(device, path, gguf_source, context, repack_q8=None, repack_experts=None, kv_type=None):
+def load_photon_safetensors(path):
+    """Pure-Python (struct+json+numpy) loader for PHOTON Design B .safetensors weights."""
+    path = Path(path)
+    with path.open("rb") as f:
+        header_len = struct.unpack("<Q", f.read(8))[0]
+        header = json.loads(f.read(header_len).decode("utf-8"))
+        data_offset = 8 + header_len
+        raw_bytes = f.read()
+    meta = header.get("__metadata__", {})
+    chunk_size = int(meta.get("chunk_size", 4))
+    if chunk_size not in (4, 8):
+        raise ValueError(f"unsupported PHOTON chunk_size={chunk_size} (expected 4 or 8)")
+    lora_rank = int(meta.get("lora_rank", 0))
+    lora_alpha = float(meta.get("lora_alpha", 0.0))
+    scaling = (lora_alpha / float(lora_rank)) if lora_rank > 0 else 0.0
+    tensors = {}
+    for name, info in header.items():
+        if name == "__metadata__":
+            continue
+        dtype = info["dtype"]
+        shape = tuple(info["shape"])
+        start, end = info["data_offsets"]
+        buf = memoryview(raw_bytes)[start:end]
+        if dtype == "F32":
+            arr = np.frombuffer(buf, dtype=np.float32).reshape(shape).copy()
+        elif dtype == "F16":
+            arr = np.frombuffer(buf, dtype=np.float16).reshape(shape).copy()
+        elif dtype == "BF16":
+            u16 = np.frombuffer(buf, dtype=np.uint16).reshape(shape)
+            arr = (u16.astype(np.uint32) << 16).view(np.float32).copy()
+        else:
+            raise ValueError(f"unsupported PHOTON safetensors dtype {dtype!r} for {name}")
+        tensors[name] = arr
+    present_layers = set()
+    for ip in (5, 11, 17, 23):
+        pfx = f"blk.{ip}.photon."
+        req_names = ("k_norm", "k_proj_w", "k_proj_b", "v_norm", "v_proj_w", "v_proj_b", "coarse_bias")
+        found = [req for req in req_names if pfx + req in tensors]
+        if len(found) == len(req_names):
+            present_layers.add(ip)
+        elif found:
+            missing = [req for req in req_names if req not in found]
+            raise ValueError(f"incomplete PHOTON tensors at layer {ip} in {path}: missing {missing}")
+    if not present_layers:
+        raise ValueError(f"no PHOTON global layer tensors found in {path}")
+    return {
+        "path": path,
+        "meta": meta,
+        "chunk_size": chunk_size,
+        "lora_rank": lora_rank,
+        "lora_alpha": lora_alpha,
+        "scaling": scaling,
+        "present_layers": frozenset(present_layers),
+        "tensors": tensors,
+    }
+
+
+def upload_model(
+    device, path, gguf_source, context, repack_q8=None, repack_experts=None,
+    kv_type=None, photon_path=None, photon_keep_exact=None,
+):
     if gguf_source is not None and Path(gguf_source).is_dir():
         sys.path.insert(0, str(gguf_source))
     from gguf import GGUFReader
@@ -328,18 +413,68 @@ def upload_model(device, path, gguf_source, context, repack_q8=None, repack_expe
             resident += (t.n_bytes * 34 + 63) // 64  # BF16 (64 B/32) converts to Q8_0 (34 B/32)
         else:
             resident += t.n_bytes
+    photon_pkg = load_photon_safetensors(photon_path) if photon_path is not None else None
+    keep_exact = parse_photon_keep_exact(photon_keep_exact) if photon_pkg is not None else frozenset()
+    if photon_pkg is not None:
+        keep_exact = keep_exact | (frozenset((5, 11, 17, 23)) - photon_pkg["present_layers"])
+    active_global_phys = [ip for ip in (5, 11, 17, 23) if ip not in keep_exact]
+    if photon_pkg is not None and not active_global_phys:
+        photon_pkg = None
+    photon_chunk_size = photon_pkg["chunk_size"] if photon_pkg is not None else 0
+    n_photon_visits = 0
+    if photon_pkg is not None:
+        for il in (5, 11, 17, 29, 35, 41, 47, 23):
+            ip = il if il < 24 else 6 + (il - 24) % 12
+            if ip not in keep_exact:
+                n_photon_visits += 1
+    n_exact_visits = 8 - n_photon_visits
+    photon_extra_bytes = 0
+    photon_diag_proj = {}
+    if photon_pkg is not None:
+        in_dim = photon_chunk_size * 1024
+        force_dense = os.environ.get("INKLING_PHOTON_FORCE_DENSE") == "1"
+        pt_all = photon_pkg["tensors"]
+        for ip in active_global_phys:
+            ppfx = f"blk.{ip}.photon."
+            if not force_dense:
+                kp = np.ascontiguousarray(pt_all[ppfx + "k_proj_w"], dtype=np.float16)
+                vp = np.ascontiguousarray(pt_all[ppfx + "v_proj_w"], dtype=np.float16)
+                if kp.shape == (1024, in_dim) and vp.shape == (1024, in_dim):
+                    kw3 = kp.reshape(1024, photon_chunk_size, 1024)
+                    vw3 = vp.reshape(1024, photon_chunk_size, 1024)
+                    kw_nz = kw3.view(np.uint16) & np.uint16(0x7FFF)
+                    vw_nz = vw3.view(np.uint16) & np.uint16(0x7FFF)
+                    if (int(np.count_nonzero(kw_nz)) == int(np.count_nonzero(np.diagonal(kw_nz, axis1=0, axis2=2)))
+                            and int(np.count_nonzero(vw_nz)) == int(np.count_nonzero(np.diagonal(vw_nz, axis1=0, axis2=2)))):
+                        photon_diag_proj[ip] = (
+                            np.ascontiguousarray(np.diagonal(kw3, axis1=0, axis2=2), dtype=np.float16),
+                            np.ascontiguousarray(np.diagonal(vw3, axis1=0, axis2=2), dtype=np.float16),
+                        )
+            proj_bytes = (in_dim * 2) if (ip in photon_diag_proj) else (1024 * in_dim * 2)
+            photon_extra_bytes += 2 * (in_dim * 4 + proj_bytes + 1024 * 4) + 24 * 4
+    resident += photon_extra_bytes
     env_lq8 = os.environ.get("INKLING_LOCAL_Q8")
     use_local_q8 = (context >= 1024) and (env_lq8 != "0")
     local_kv = (40 * 2 * 1064960) if use_local_q8 else (40 * min(context, 1024) * 1024 * 4)
     page_bytes = 1179648 if kv_type_id == 1 else 2129920
-    if context >= 2048:
+    paged_global = (context >= 2048) or (photon_chunk_size > 0 and context > 1024)
+    if paged_global:
         g_cap = ((context + 2047) // 2048) * 2048
-        global_kv = 8 * 2 * ((g_cap // 2048) * page_bytes)
+        exact_pages = g_cap // 2048
+        far_pages = max(1, ((g_cap // photon_chunk_size) + 2047) // 2048) if photon_chunk_size > 0 else 0
+        global_kv = (
+            n_exact_visits * 2 * exact_pages * page_bytes
+            + n_photon_visits * 2 * (1 + far_pages) * page_bytes
+        )
     else:
         global_kv = 8 * context * 1024 * 4
     cache = local_kv + global_kv
     wide_est = 72 if (sys.platform == "win32" and context >= 98304) else 132
-    scratch = max(128, (context + 1023) // 1024) * 24 * 130 * 4 + wide_est * 1024 * 1024
+    partial_chunks = (
+        128 if (photon_chunk_size > 0 and n_exact_visits == 0 and paged_global)
+        else max(128, (context + 1023) // 1024)
+    )
+    scratch = partial_chunks * 24 * 130 * 4 + wide_est * 1024 * 1024
     max_staging = 24 * 1024 * 1024
     free = device.free_bytes()
     emb_bytes = tensors["token_embd.weight"].n_bytes
@@ -378,27 +513,48 @@ def upload_model(device, path, gguf_source, context, repack_q8=None, repack_expe
             raise ValueError(f"invalid tensor layout or type for {name}")
         return t.data
 
-    def bf16_to_q8_0(raw_u8, rows, cols):
-        u16 = np.frombuffer(np.ascontiguousarray(raw_u8), dtype=np.uint16).reshape(rows, cols)
-        f32 = (u16.astype(np.uint32) << 16).view(np.float32).reshape(rows, cols // 32, 32)
-        amax = np.max(np.abs(f32), axis=2)
+    def f32_to_q8_0(f32, rows, cols):
+        blk = np.ascontiguousarray(f32, dtype=np.float32).reshape(rows, cols // 32, 32)
+        amax = np.max(np.abs(blk), axis=2)
         scales = (amax / 127.0).astype(np.float16)
         inv = np.where(scales > 0, 1.0 / scales.astype(np.float32), 0.0)
-        q = np.clip(np.rint(f32 * inv[:, :, None]), -127, 127).astype(np.int8)
+        q = np.clip(np.rint(blk * inv[:, :, None]), -127, 127).astype(np.int8)
         out = np.empty((rows, cols // 32, 34), dtype=np.uint8)
         out[:, :, :2] = scales.view(np.uint8).reshape(rows, cols // 32, 2)
         out[:, :, 2:] = q.view(np.uint8)
         return out
 
-    def tensor_q8_or_bf16(name, shape):
+    def q8_0_to_f32(raw_u8, rows, cols):
+        arr = np.frombuffer(np.ascontiguousarray(raw_u8), dtype=np.uint8).reshape(rows, cols // 32, 34)
+        scales = arr[:, :, :2].copy().view(np.float16).reshape(rows, cols // 32, 1).astype(np.float32)
+        q = arr[:, :, 2:].view(np.int8).astype(np.float32)
+        return (q * scales).reshape(rows, cols)
+
+    def bf16_to_f32(raw_u8, rows, cols):
+        u16 = np.frombuffer(np.ascontiguousarray(raw_u8), dtype=np.uint16).reshape(rows, cols)
+        return (u16.astype(np.uint32) << 16).view(np.float32)
+
+    def bf16_to_q8_0(raw_u8, rows, cols):
+        return f32_to_q8_0(bf16_to_f32(raw_u8, rows, cols), rows, cols)
+
+    def tensor_q8_or_bf16(name, shape, lora_delta=None):
         t = tensors.get(name)
         if t is None or tuple(t.shape) != shape:
             raise ValueError(f"invalid tensor layout for {name}")
         tt = int(t.tensor_type)
+        rows, cols = shape[1], shape[0]
+        if lora_delta is not None:
+            if tt == 8:
+                base = q8_0_to_f32(t.data, rows, cols)
+            elif tt == 30:
+                base = bf16_to_f32(t.data, rows, cols)
+            else:
+                raise ValueError(f"unsupported dense tensor type {tt} for {name}")
+            return f32_to_q8_0(base + lora_delta, rows, cols)
         if tt == 8:
             return t.data
         if tt == 30:
-            return bf16_to_q8_0(t.data, shape[1], shape[0])
+            return bf16_to_q8_0(t.data, rows, cols)
         raise ValueError(f"unsupported dense tensor type {tt} for {name}")
 
     prepared = Weights()
@@ -510,6 +666,7 @@ def upload_model(device, path, gguf_source, context, repack_q8=None, repack_expe
             return None
 
         ctrl_query, ctrl_down = [], []
+        photon_lora_merged = 0
         for index, layer in enumerate(prepared.layers):
             local = pattern[index]
             layer.windowed = local
@@ -518,13 +675,63 @@ def upload_model(device, path, gguf_source, context, repack_q8=None, repack_expe
             def place(value, name, shape, kind=0, lay=layer, pfx=prefix):
                 schedule_raw(lay, value, tensor(pfx + name, shape, kind))
 
+            use_photon_layer = (photon_pkg is not None) and (not local) and (index not in keep_exact)
             for dest, name, shape in (
                 ("q", "attn_q", (WIDTH, 3072)), ("k", "attn_k", (WIDTH, 1024)),
                 ("v", "attn_v", (WIDTH, 1024)), ("o", "attn_output", (3072, WIDTH)),
                 ("gate", "attn_gate", (WIDTH, 3072)), ("rel", "attn_rel", (WIDTH, 384)),
                 ("sink", "attn_sink_proj", (WIDTH, 24)),
             ):
-                schedule_q8_tiled(layer, dest, tensor_q8_or_bf16(prefix + name + ".weight", shape), shape[1], shape[0])
+                lora_delta = None
+                if use_photon_layer:
+                    ka = f"blk.{index}.photon.lora.{name}.a"
+                    kb = f"blk.{index}.photon.lora.{name}.b"
+                    pt = photon_pkg["tensors"]
+                    if ka in pt and kb in pt:
+                        la = np.ascontiguousarray(pt[ka], dtype=np.float32)
+                        lb = np.ascontiguousarray(pt[kb], dtype=np.float32)
+                        rows, cols = shape[1], shape[0]
+                        if lb.shape[0] != rows or la.shape[1] != cols or lb.shape[1] != la.shape[0]:
+                            raise ValueError(
+                                f"PHOTON LoRA shape mismatch for {prefix}{name}: "
+                                f"B={lb.shape}, A={la.shape}, expected ({rows}, r) x (r, {cols})"
+                            )
+                        lora_delta = (lb @ la) * np.float32(photon_pkg["scaling"])
+                        photon_lora_merged += 1
+                schedule_q8_tiled(
+                    layer, dest,
+                    tensor_q8_or_bf16(prefix + name + ".weight", shape, lora_delta=lora_delta),
+                    shape[1], shape[0],
+                )
+            if use_photon_layer:
+                pt = photon_pkg["tensors"]
+                ppfx = f"blk.{index}.photon."
+                in_dim = photon_chunk_size * 1024
+                k_norm = np.ascontiguousarray(pt[ppfx + "k_norm"], dtype=np.float32)
+                k_proj = np.ascontiguousarray(pt[ppfx + "k_proj_w"], dtype=np.float16)
+                k_bias = np.ascontiguousarray(pt[ppfx + "k_proj_b"], dtype=np.float32)
+                v_norm = np.ascontiguousarray(pt[ppfx + "v_norm"], dtype=np.float32)
+                v_proj = np.ascontiguousarray(pt[ppfx + "v_proj_w"], dtype=np.float16)
+                v_bias = np.ascontiguousarray(pt[ppfx + "v_proj_b"], dtype=np.float32)
+                c_bias = np.ascontiguousarray(pt[ppfx + "coarse_bias"], dtype=np.float32)
+                if (k_norm.shape != (in_dim,) or k_proj.shape != (1024, in_dim) or k_bias.shape != (1024,)
+                        or v_norm.shape != (in_dim,) or v_proj.shape != (1024, in_dim) or v_bias.shape != (1024,)
+                        or c_bias.shape != (24,)):
+                    raise ValueError(f"invalid PHOTON compressor tensor shapes at layer {index}")
+                schedule_raw(layer, "photon_k_norm", k_norm)
+                if index in photon_diag_proj:
+                    schedule_raw(layer, "photon_k_proj", photon_diag_proj[index][0])
+                    schedule_raw(layer, "photon_v_proj", photon_diag_proj[index][1])
+                    layer.photon_diag = 1
+                else:
+                    schedule_raw(layer, "photon_k_proj", k_proj)
+                    schedule_raw(layer, "photon_v_proj", v_proj)
+                    layer.photon_diag = 0
+                schedule_raw(layer, "photon_k_bias", k_bias)
+                schedule_raw(layer, "photon_v_norm", v_norm)
+                schedule_raw(layer, "photon_v_bias", v_bias)
+                schedule_raw(layer, "photon_coarse_bias", c_bias)
+                layer.photon_chunk_size = photon_chunk_size
             for dest, name, shape in (
                 ("q_clip", "attn_q_clip", (128, 24)), ("rel_clip", "attn_rel_clip", (16, 24)),
                 ("rel_bias", "attn_rel_bias", (16, 1024)),
@@ -606,8 +813,14 @@ def upload_model(device, path, gguf_source, context, repack_q8=None, repack_expe
         if use_host_head:
             host_parts.append("output.weight")
         host_note = f", host_mapped=[{', '.join(host_parts)}]" if host_parts else ""
+        keep_note = f", keep_exact={sorted(keep_exact)}" if keep_exact else ""
+        diag_note = f", diag={len(photon_diag_proj)}/{len(active_global_phys)}" if photon_diag_proj else ""
+        photon_note = (
+            f", photon=B{photon_chunk_size}(visits={n_photon_visits}/8{keep_note}{diag_note}, lora_merged={photon_lora_merged}, step={photon_pkg['meta'].get('step', '?')})"
+            if photon_pkg is not None else ""
+        )
         print(
-            f"note: kv_type={kv_name}, WeightArena slabs={len(arena.slabs)} "
+            f"note: kv_type={kv_name}{photon_note}, WeightArena slabs={len(arena.slabs)} "
             f"(packed {arena.packed_tensors} tensors) + {len(arena.paired_slabs)} expert slabs "
             f"+ {len(arena.direct_items)} direct{host_note}.",
             file=sys.stderr,
@@ -621,9 +834,16 @@ def upload_model(device, path, gguf_source, context, repack_q8=None, repack_expe
 
 
 class Decoder:
-    def __init__(self, model, context, hip_bin=HIP_BIN, gguf_source=GGUF_SOURCE, kv_type=None):
+    def __init__(
+        self, model, context, hip_bin=HIP_BIN, gguf_source=GGUF_SOURCE,
+        kv_type=None, photon_path=None, photon_keep_exact=None,
+    ):
         if not 1 <= context <= 1048576:
             raise ValueError("context must be between 1 and 1048576")
+        if photon_path is None and DEFAULT_PHOTON is not None:
+            photon_path = DEFAULT_PHOTON
+        self.photon_path = Path(photon_path) if photon_path is not None else None
+        self.photon_keep_exact = parse_photon_keep_exact(photon_keep_exact) if self.photon_path is not None else frozenset()
         self.kv_type, kv_type_id = parse_kv_type(kv_type)
         self.device = Device(hip_bin)
         self.handle = P()
@@ -651,7 +871,11 @@ class Decoder:
             self.snapshot_size_handle = bind(lib, "inkling_session_snapshot_size", [P, C.POINTER(C.c_uint64)])
             self.save_state_handle = bind(lib, "inkling_session_save_state", [P, P, C.c_uint64, C.POINTER(I)])
             self.restore_state_handle = bind(lib, "inkling_session_restore_state", [P, P, C.c_uint64, I])
-            weights = upload_model(self.device, model, gguf_source, context, repack_q8, repack_experts, kv_type=self.kv_type)
+            weights = upload_model(
+                self.device, model, gguf_source, context, repack_q8, repack_experts,
+                kv_type=self.kv_type, photon_path=self.photon_path,
+                photon_keep_exact=self.photon_keep_exact,
+            )
             self.weights = weights
             self.logits = self.device.allocate(VOCAB * 4)
             self.argmax_pinned, self.argmax_dev = self.device.allocate_host_mapped(4)
@@ -813,11 +1037,7 @@ class Decoder:
         result = None
         while start < total:
             if sys.platform == "win32":
-                if batch > 64 and (self.position >= 262144):
-                    eff_batch = 64
-                elif batch > 128 and (self.position >= 131072):
-                    eff_batch = 128
-                elif batch > 256 and ((self.context >= 196608) or (self.position >= 49152)):
+                if batch > 256 and (self.position >= 262144):
                     eff_batch = 256
                 elif batch > 512 and (self.position >= 32768):
                     eff_batch = 512
@@ -834,24 +1054,21 @@ class Decoder:
             result = self.prefill_block(chunk, logits=is_last)
             if not is_last:
                 if adaptive_wddm:
+                    dt = perf_counter() - t0
                     if self.context >= 196608 or self.position >= 49152:
-                        dt = perf_counter() - t0
-                        sleep(max(0.030, 0.15 * dt))
+                        sleep(max(0.012, 0.04 * dt))
                     elif self.position >= 32768:
-                        dt = perf_counter() - t0
-                        sleep(max(0.010, 0.05 * dt))
-                    elif total > 4096:
-                        dt = perf_counter() - t0
-                        if dt > 0.25:
-                            sleep(0.005)
+                        sleep(max(0.008, 0.03 * dt))
+                    elif total > 4096 and dt > 0.20:
+                        sleep(0.005)
                 elif wddm_yield_s and wddm_yield_s > 0.0:
                     sleep(wddm_yield_s)
-        if self.context >= 196608 or (
-            sys.platform == "win32"
-            and self._wide_cap > 256
-            and (self.position >= 49152 or self.device.free_bytes() < 1600 * 1024 * 1024)
-        ):
-            self.release_wide()
+        if sys.platform == "win32" and self._wide_cap > 0:
+            free_b = self.device.free_bytes()
+            if (self._wide_cap > 512 and (self.context >= 196608 or free_b < 1400 * 1024 * 1024)) or (
+                free_b < 800 * 1024 * 1024
+            ):
+                self.release_wide()
         return result
 
     def step(self, token, logits=True, trace=False):
@@ -961,6 +1178,10 @@ def main():
     parser.add_argument("--context", type=int, default=4096)
     parser.add_argument("--kv-type", choices=("q8", "q4"), default=None,
                         help="KV cache quantization for global layers (default: q8 or INKLING_KV_TYPE)")
+    parser.add_argument("--photon", type=Path, default=DEFAULT_PHOTON,
+                        help="Path to PHOTON Design B .safetensors weights (or set INKLING_PHOTON)")
+    parser.add_argument("--photon-keep-exact", type=str, default=DEFAULT_PHOTON_KEEP_EXACT,
+                        help="Comma-separated global physical layers to keep uncompressed 1:1, e.g. '5,23' (or INKLING_PHOTON_KEEP_EXACT)")
     parser.add_argument("--runtime", type=Path, default=DEFAULT_REF)
     parser.add_argument("--hip-bin", type=Path, default=HIP_BIN)
     parser.add_argument("--gguf-source", type=Path, default=GGUF_SOURCE)
@@ -980,7 +1201,7 @@ def main():
             parser.error(f"--tokens IDs must be in 0..{VOCAB - 1}")
         if len(ids) + args.generate - 1 > args.context:
             parser.error("the prompt and generation exceed the context")
-        with Decoder(args.model, args.context, args.hip_bin, args.gguf_source, kv_type=args.kv_type) as decoder:
+        with Decoder(args.model, args.context, args.hip_bin, args.gguf_source, kv_type=args.kv_type, photon_path=args.photon, photon_keep_exact=args.photon_keep_exact) as decoder:
             decoder.use_graph(args.hip_graph)
             decoder.use_prefill_matrix(args.prefill_matrix)
             _run_generation(decoder, ids, args.prefill_batch, args.generate, args.full_logits, tokenizer=None)
@@ -1000,7 +1221,7 @@ def main():
             parser.error("the prompt produced no tokens")
         if len(ids) + args.generate - 1 > args.context:
             parser.error("the prompt and generation exceed the context")
-        with Decoder(args.model, args.context, args.hip_bin, args.gguf_source, kv_type=args.kv_type) as decoder:
+        with Decoder(args.model, args.context, args.hip_bin, args.gguf_source, kv_type=args.kv_type, photon_path=args.photon, photon_keep_exact=args.photon_keep_exact) as decoder:
             decoder.use_graph(args.hip_graph)
             decoder.use_prefill_matrix(args.prefill_matrix)
             _run_generation(decoder, ids, args.prefill_batch, args.generate, args.full_logits, tokenizer=tokenizer)

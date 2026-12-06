@@ -26,6 +26,13 @@ typedef struct inkling_layer_weights {
     const float * ctrl_gain, * ctrl_forget, * ctrl_norm;
     int32_t expert_quant;
     int32_t windowed;
+    const float * photon_k_norm, * photon_k_bias;
+    const void * photon_k_proj;
+    const float * photon_v_norm, * photon_v_bias;
+    const void * photon_v_proj;
+    const float * photon_coarse_bias;
+    int32_t photon_chunk_size;
+    int32_t photon_diag;
 } inkling_layer_weights;
 
 typedef struct inkling_weights {

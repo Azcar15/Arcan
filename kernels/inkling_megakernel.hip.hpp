@@ -58,7 +58,7 @@ __device__ __forceinline__ uint32_t mega_nvfp4_lookup_4(uint32_t n4) {
     const uint32_t sel = n4 & 0x07070707u;
     const uint32_t r_pos = __builtin_amdgcn_perm(0x0c080604u, 0x03020100u, sel);
     const uint32_t r_neg = __builtin_amdgcn_perm(0xf4f8fafcu, 0xfdfeff00u, sel);
-    const uint32_t mask = __builtin_amdgcn_perm(0xffffffffu, 0u, (n4 >> 1) & 0x04040404u);
+    const uint32_t mask = __builtin_amdgcn_perm(0u, 0x00008000u, n4 & 0x08080808u);
     return (r_neg & mask) | (r_pos & ~mask);
 }
 
@@ -66,7 +66,7 @@ __device__ __forceinline__ uint32_t mega_iq4_lookup_4(uint32_t n4) {
     const uint32_t sel = n4 & 0x07070707u;
     const uint32_t r_lo = __builtin_amdgcn_perm(0xf6eaddcfu, 0xbfad9881u, sel);
     const uint32_t r_hi = __builtin_amdgcn_perm(0x71594535u, 0x26190d01u, sel);
-    const uint32_t mask = __builtin_amdgcn_perm(0xffffffffu, 0u, (n4 >> 1) & 0x04040404u);
+    const uint32_t mask = __builtin_amdgcn_perm(0u, 0x00008000u, n4 & 0x08080808u);
     return (r_hi & mask) | (r_lo & ~mask);
 }
 

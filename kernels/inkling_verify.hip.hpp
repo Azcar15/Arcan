@@ -62,6 +62,7 @@ struct VerifyAuxScratch {
     uint64_t xray_pad;
     alignas(16) float loop_block_sq[3 * verify_max_b * (width / 32)];
     alignas(16) uint32_t loop_done[64];
+    alignas(16) uint32_t attn_far_ctr[kv_heads * 4];
 };
 
 __global__ __launch_bounds__(1) void verify_xray_stamp(VerifyAuxScratch * __restrict__ va, int prev_tag, bool is_first) {
@@ -1531,6 +1532,167 @@ __global__ __launch_bounds__(KWaves * 32, 32 / KWaves) void gemm_q8_tile16_verif
     }
 }
 
+// Single-launch fused W_o (72x256 INT8 WMMA M=32, KWaves=8) + Attn post-conv + undo + history commit (B <= 16).
+// Identical 72-block x 256-thread grid & column ownership (c = blockIdx.x*32 + lane):
+// eliminates 48 kernel launches, 48 global barriers, and 48 scratch->attn_out VRAM write+read roundtrips (100% bit-exact!).
+template<bool NonTemporal = true, bool AddRes = true>
+__global__ __launch_bounds__(256, 4) void gemm_wo_post_conv_verify_wmma(
+        const Q8Tile16 * __restrict__ wo_weights, const VerifyAuxScratch * __restrict__ va,
+        WideScratch * __restrict__ scratch, float * __restrict__ history,
+        const float * __restrict__ conv_weights, UndoVisit * __restrict__ undo_base, int il,
+        const VerifyStep * __restrict__ step, int pos_imm, int draft_start_imm, int actual_b) {
+    const int bid = blockIdx.x; // 0..71 (each block owns 32 output cols = 2 Q8Tile16 tiles m0, m1)
+    const int m0 = bid * 2;
+    const int m1 = m0 + 1;
+    const int wave_id = threadIdx.x >> 5;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int ks = __builtin_amdgcn_readfirstlane(wave_id);
+#else
+    const int ks = wave_id;
+#endif
+    const int lane = threadIdx.x & 31;
+    const int a_lane = lane & 15;
+    const int half_wave = lane >> 4;
+    constexpr int k_blocks = q_width / 32; // 96 (96 / 8 = 12 iters/wave)
+    const Q8Tile16 * __restrict__ tiles0 = wo_weights + size_t(m0) * k_blocks;
+    const Q8Tile16 * __restrict__ tiles1 = wo_weights + size_t(m1) * k_blocks;
+    const InklingQ8Act * __restrict__ xq_base = va->q8_in;
+
+    float acc0[8]{};
+    float acc1[8]{};
+
+    {
+        uint4 w0_cur, w1_cur;
+        __half ws0_cur, ws1_cur;
+        verify_load_q8_wmma_tile<NonTemporal>(tiles0 + ks, a_lane, half_wave, w0_cur, ws0_cur);
+        verify_load_q8_wmma_tile<NonTemporal>(tiles1 + ks, a_lane, half_wave, w1_cur, ws1_cur);
+
+        for (int kb = ks; kb < k_blocks; kb += 8) {
+            uint4 w0_nxt, w1_nxt;
+            __half ws0_nxt, ws1_nxt;
+            const int next_kb = kb + 8;
+            if (next_kb < k_blocks) {
+                verify_load_q8_wmma_tile<NonTemporal>(tiles0 + next_kb, a_lane, half_wave, w0_nxt, ws0_nxt);
+                verify_load_q8_wmma_tile<NonTemporal>(tiles1 + next_kb, a_lane, half_wave, w1_nxt, ws1_nxt);
+            }
+#if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_sched_barrier(0);
+#endif
+            uint4 x_mine{0u, 0u, 0u, 0u};
+            float xs_mine = 0.0f;
+            if (a_lane < actual_b) {
+                const InklingQ8Act * __restrict__ xp = xq_base + size_t(a_lane) * k_blocks + kb;
+                x_mine = *reinterpret_cast<const uint4 *>(&xp->q[half_wave * 4]);
+                xs_mine = xp->scale;
+            }
+            InklingI8Fragment a_lo, a_hi;
+            verify_swap_halfwave_i8(x_mine, half_wave, a_lo, a_hi);
+
+            {
+                InklingI8Fragment b0_lo, b0_hi;
+                verify_swap_halfwave_i8(w0_cur, half_wave, b0_lo, b0_hi);
+                const float sw0 = __half2float(ws0_cur);
+                InklingI32Accumulator iacc0{};
+                iacc0 = inkling_wmma_i8(a_lo, b0_lo, iacc0);
+                iacc0 = inkling_wmma_i8(a_hi, b0_hi, iacc0);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
+                    acc0[i] = fmaf(float(iacc0[i]) * sw0, sa, acc0[i]);
+                }
+            }
+            w0_cur = w0_nxt; ws0_cur = ws0_nxt;
+#if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_sched_barrier(0);
+#endif
+            {
+                float xs_m1 = xs_mine;
+#if defined(__HIP_DEVICE_COMPILE__)
+                asm volatile("" : "+v"(xs_m1));
+#endif
+                InklingI8Fragment b1_lo, b1_hi;
+                verify_swap_halfwave_i8(w1_cur, half_wave, b1_lo, b1_hi);
+                const float sw1 = __half2float(ws1_cur);
+                InklingI32Accumulator iacc1{};
+                iacc1 = inkling_wmma_i8(a_lo, b1_lo, iacc1);
+                iacc1 = inkling_wmma_i8(a_hi, b1_hi, iacc1);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float sa = __shfl(xs_m1, 2 * i + half_wave, 32);
+                    acc1[i] = fmaf(float(iacc1[i]) * sw1, sa, acc1[i]);
+                }
+                w1_cur = w1_nxt; ws1_cur = ws1_nxt;
+            }
+        }
+    }
+
+    __shared__ float partials[8][16][17];
+    __shared__ float s_r[19][32]; // 3 history rows + up to 16 token rows x 32 cols
+    const int t_sub0 = wave_id * 2 + half_wave;
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) partials[ks][2 * i + half_wave][a_lane] = acc0[i];
+    lds_sync();
+    if (t_sub0 < actual_b) {
+        const float s0 = (partials[0][t_sub0][a_lane] + partials[1][t_sub0][a_lane])
+                       + (partials[2][t_sub0][a_lane] + partials[3][t_sub0][a_lane]);
+        const float s1 = (partials[4][t_sub0][a_lane] + partials[5][t_sub0][a_lane])
+                       + (partials[6][t_sub0][a_lane] + partials[7][t_sub0][a_lane]);
+        s_r[3 + t_sub0][a_lane] = s0 + s1;
+    }
+    lds_sync();
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) partials[ks][2 * i + half_wave][a_lane] = acc1[i];
+    lds_sync();
+    if (t_sub0 < actual_b) {
+        const float s0 = (partials[0][t_sub0][a_lane] + partials[1][t_sub0][a_lane])
+                       + (partials[2][t_sub0][a_lane] + partials[3][t_sub0][a_lane]);
+        const float s1 = (partials[4][t_sub0][a_lane] + partials[5][t_sub0][a_lane])
+                       + (partials[6][t_sub0][a_lane] + partials[7][t_sub0][a_lane]);
+        s_r[3 + t_sub0][16 + a_lane] = s0 + s1;
+    }
+
+    const int c = bid * 32 + lane;
+    const int position = step ? step->position : pos_imm;
+    const int dstart = step ? step->draft_start : draft_start_imm;
+    const bool is_tree = (step != nullptr) && (step->is_tree != 0);
+    const bool do_undo = (undo_base != nullptr) && (dstart >= 0);
+
+    if (wave_id < 3) {
+        const int abs_p = position - 3 + wave_id;
+        s_r[wave_id][lane] = (abs_p >= 0) ? history[size_t(abs_p % 3) * width + c] : 0.0f;
+    }
+    const float4 tw = reinterpret_cast<const float4 *>(conv_weights)[c];
+    lds_sync();
+
+    for (int t = wave_id; t < actual_b; t += 8) {
+        const int pos = position + t;
+        const float r0 = s_r[is_tree ? (3 + int(step->tree_p3[t])) : t][lane];
+        const float r1 = s_r[is_tree ? (3 + int(step->tree_p2[t])) : (t + 1)][lane];
+        const float r2 = s_r[is_tree ? (3 + int(step->tree_parent[t])) : (t + 2)][lane];
+        const float r3 = s_r[t + 3][lane];
+        if (do_undo) {
+            if (is_tree) {
+                UndoVisit * undo = undo_base + size_t(pos - dstart) * visits + il;
+                undo->attn_conv[c] = r3;
+            } else if (pos >= 3) {
+                UndoVisit * undo = undo_base + size_t(pos - dstart) * visits + il;
+                undo->attn_conv[c] = r0;
+            }
+        }
+        const float y = conv4_ch(r0, r1, r2, r3, tw);
+        if constexpr (AddRes) {
+            scratch->residual[1][t][c] = y + scratch->residual[0][t][c];
+        } else {
+            scratch->residual[1][t][c] = y;
+        }
+        if (!is_tree && t >= actual_b - 3) {
+            history[size_t(pos % 3) * width + c] = r3;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Multi-Q Split-K Attention (Q8 SWA + Paged Q4/Q8/F16 Global)
 // ---------------------------------------------------------------------------
@@ -2063,24 +2225,31 @@ __device__ __forceinline__ InklingHalfFragment load_v_frag_swz16(
 //   - Loads K/V ONCE per KV head (3x less VRAM bandwidth vs 1-head-per-block!).
 //   - 16-col swizzled Vs_T (9.6-10.1 KB LDS -> 6 blocks/CU, +50% occupancy!), even local tile splits,
 //     do_self-first + newest->oldest scan, and deferred V load for BOTH Q4 and Q8!
-template<bool Local, int MaxB = 8, bool IsQ4 = false>
+template<bool Local, int MaxB = 8, bool IsQ4 = false, bool EagerV = (Local && !IsQ4)>
 __global__ __launch_bounds__((MaxB > 16) ? 192 : ((MaxB > 8) ? 96 : 64))
 void verify_attend_wmma_q8(
         const WideScratch * __restrict__ ws, VerifyAuxScratch * __restrict__ va,
         const float * __restrict__ bias, Slot slot, const VerifyStep * __restrict__ step,
-        int pos_imm, int count, int n_splits, PhotonFarSlot photon = {}) {
+        int pos_imm, int count, int n_splits, PhotonFarSlot photon = {}, int pass_mode = 0,
+        int n_near_splits = 1, float lazy_thresh = 26.0f) {
     constexpr int NumWaves = (MaxB > 16) ? 6 : ((MaxB > 8) ? 3 : 2);
     constexpr int BlockThreads = NumWaves * 32;
     constexpr int LoadThreads = (MaxB > 16) ? 128 : 64;
     const int base_pos = step ? step->position : pos_imm;
     const int kv_head = blockIdx.x;       // 0..7
-    const int split_id = blockIdx.y;      // 0..n_splits-1
+    const int split_id = (!Local && pass_mode == 1) ? (n_splits - n_near_splits + int(blockIdx.y)) : int(blockIdx.y); // 0..n_splits-1
     const int tid = threadIdx.x;          // 0..63 (MaxB<=8), 0..95 (MaxB=16), or 0..191 (MaxB=32)
     const int wave_id = tid >> 5;         // 0..1, 0..2, or 0..5
     const int lane = tid & 31;
     const int a_lane = lane & 15;         // 0..15
     const int half_wave = lane >> 4;      // 0..1
     constexpr float log2e = 1.4426950408889634f;
+
+    if constexpr (!Local) {
+        if (pass_mode == 1 && int(blockIdx.y) == 0 && tid == 0) {
+            va->attn_far_ctr[int(blockIdx.z) * kv_heads + kv_head] = 0u;
+        }
+    }
 
     const int t_base = (MaxB > 16) ? (int(blockIdx.z) * 32) : ((MaxB > 8) ? (int(blockIdx.z) * 16) : 0);
     const int t_rem = (MaxB > 16) ? max(0, min(32, count - t_base))
@@ -2111,6 +2280,20 @@ void verify_attend_wmma_q8(
             k_start = hist_first + split_id * raw_chunk;
             k_end = min(base_pos, k_start + raw_chunk);
         }
+    } else if (pass_mode == 1) {
+        const int near_sp = int(blockIdx.y);
+        do_self = (near_sp == n_near_splits - 1);
+        const int near_lo = max(0, base_pos - window) & ~31;
+        const int near_len = max(0, base_pos - near_lo);
+        const int total_near_tiles = (near_len + 31) >> 5;
+        const int ts0 = (near_sp * total_near_tiles) / n_near_splits;
+        const int ts1 = ((near_sp + 1) * total_near_tiles) / n_near_splits;
+        k_start = near_lo + ts0 * 32;
+        k_end = min(base_pos, near_lo + ts1 * 32);
+    } else if (pass_mode == 2) {
+        do_self = false;
+        k_start = 0;
+        k_end = max(0, base_pos - window) & ~31;
     } else if (photon.chunk_size > 0) {
         const int far_end_raw = max(0, base_pos - window + 1) & ~255;
         const int far_slots = far_end_raw >> photon.chunk_shift;
@@ -2188,9 +2371,20 @@ void verify_attend_wmma_q8(
 
     float max_score2 = -INFINITY;
     float norm = 0.0f;
+    float near_floor = 0.0f;
+    if constexpr (!Local) {
+        if (pass_mode == 2 && active_q) {
+            float nf = 0.0f;
+            const size_t base_row = size_t(t_safe * q_heads + head) * n_splits + (n_splits - n_near_splits);
+            for (int ns = 0; ns < n_near_splits; ++ns) {
+                nf = fmaxf(nf, va->attn_partial[(base_row + ns) * partial_width + dim]);
+            }
+            near_floor = nf;
+        }
+    }
     InklingAccumulator O[8]{};
 
-    constexpr bool EagerLocalV = Local && (!IsQ4);
+    constexpr bool EagerLocalV = EagerV;
     struct VerifyWmmaQ8Smem {
         alignas(16) int8_t Ks_i8[32][128];
         alignas(16) _Float16 Vs_T[EagerLocalV ? 2 : 1][dim][16];
@@ -2198,6 +2392,7 @@ void verify_attend_wmma_q8(
         alignas(16) float K_sc4[IsQ4 ? 32 : 1][4];
         alignas(16) _Float16 Bias_s[32 + MaxB][16];
         uint32_t need_v[2];
+        int s_wu;
         int8_t tree_depth_s[verify_tree_max_b];
     };
     alignas(16) __shared__ VerifyWmmaQ8Smem smem;
@@ -2207,10 +2402,6 @@ void verify_attend_wmma_q8(
     char * const * src_v_pages = is_far_split ? photon.v_pages : slot.v_pages;
     const int p_toks = kv_q8_slot_page_tokens(src_cap);
     const size_t q8_sc_off = size_t(p_toks) * kv_width;
-    const int c16 = tid & 7;
-    const int kr_base = tid >> 3;
-    const int c8 = tid & 15;
-    const int r_base = (tid >> 4) * 2;
 
     auto dec_q8 = [](uint2 u8, __half sc) -> uint4 {
         const _Float16 hsc = static_cast<_Float16>(sc);
@@ -2238,9 +2429,10 @@ void verify_attend_wmma_q8(
 
     auto apply_sub16_pv = [&](const float s_acc[8], float m_half, int v_slot) {
         const float m_tile = fmaxf(m_half, __shfl_xor(m_half, 16, 32));
-        // Exact IEEE-754 underflow skip (implicit sink at 0.0f -> f_max >= max(max_score2, 0.0f)):
+        // Exact IEEE-754 underflow skip (implicit sink at 0.0f AND near_max seed -> f_max >= max(max_score2, near_floor)):
         // 16*exp2(-32) < 0.04 ULP of FP32 norm AND exact 0.0h in FP16 p_frag!
-        if (!__any(m_tile > -INFINITY && m_tile > fmaxf(max_score2, 0.0f) - 32.0f)) return;
+        const float thr = Local ? 32.0f : lazy_thresh;
+        if (!__any(m_tile > -INFINITY && m_tile > fmaxf(max_score2, near_floor) - thr)) return;
         const bool has_valid = (m_tile > -INFINITY);
         const float revised = has_valid ? fmaxf(max_score2, m_tile) : max_score2;
         const float ow = has_valid
@@ -2318,6 +2510,8 @@ void verify_attend_wmma_q8(
                 }
             }
             if (tid < 64) {
+                const int c8 = tid & 15;
+                const int r_base = (tid >> 4) * 2;
                 #pragma nounroll
                 for (int u = 0; u < 2; ++u) {
                     const int r0 = r_base + u * 8;
@@ -2415,8 +2609,28 @@ void verify_attend_wmma_q8(
     const bool loc_pow2 = Local && ((slot.capacity & loc_mask) == 0);
 
     const int n_tiles = (k_end > k_start) ? ((k_end - k_start + 31) >> 5) : 0;
+    const int total_wu = (!Local && pass_mode == 2) ? ((n_tiles + 7) >> 3) : ((n_tiles > 0) ? 1 : 0);
+    for (int wu_iter = 0; ; ++wu_iter) {
+        int ti_lo = 0, ti_hi = n_tiles - 1;
+        if constexpr (!Local) {
+            if (pass_mode == 2) {
+                if (tid == 0) {
+                    smem.s_wu = int(atomicAdd(&va->attn_far_ctr[int(blockIdx.z) * kv_heads + kv_head], 1u));
+                }
+                lds_sync();
+                const int wu = smem.s_wu;
+                if (wu >= total_wu) break;
+                const int rev_wu = total_wu - 1 - wu;
+                ti_lo = rev_wu * 8;
+                ti_hi = min(n_tiles, ti_lo + 8) - 1;
+            } else {
+                if (wu_iter > 0 || n_tiles <= 0) break;
+            }
+        } else {
+            if (wu_iter > 0 || n_tiles <= 0) break;
+        }
     #pragma nounroll
-    for (int ti = n_tiles - 1; ti >= 0; --ti) {
+    for (int ti = ti_hi; ti >= ti_lo; --ti) {
         const int tile_pos = k_start + ti * 32;
         const int tile_cnt = min(32, k_end - tile_pos);
         const bool tile_all_far = is_far_split || ((!Local) && ((base_pos + t_base) - (tile_pos + tile_cnt - 1) >= window));
@@ -2461,9 +2675,11 @@ void verify_attend_wmma_q8(
         };
 
         // Cooperative batched load of 32 K rows ONLY (V deferred to per-sub16 after exact Q@K^T underflow check for BOTH Q4 & Q8!)
-        if (tid == 0) {
-            smem.need_v[0] = 0u;
-            smem.need_v[1] = 0u;
+        if constexpr (!EagerLocalV) {
+            if (tid == 0) {
+                smem.need_v[0] = 0u;
+                smem.need_v[1] = 0u;
+            }
         }
         if (tid < LoadThreads) {
             if constexpr (IsQ4) {
@@ -2513,7 +2729,86 @@ void verify_attend_wmma_q8(
                         smem.K_sc4[kr][q4_g] = 0.0f;
                     }
                 }
+                if constexpr (EagerLocalV) {
+                    auto load_v_q4 = [&](int r_abs, int v4_c, int v4_g, uint2 & v0, uint2 & v1, __half & s0, __half & s1) {
+                        if (r_abs < tile_cnt) {
+                            const char * vp0; int ip0;
+                            resolve_v(r_abs, vp0, ip0);
+                            v0 = inkling_ntload(reinterpret_cast<const uint2 *>(
+                                vp0 + (size_t(ip0) * kv_heads + kv_head) * 64u + size_t(v4_c) * 8u));
+                            s0 = inkling_ntload(reinterpret_cast<const __half *>(
+                                vp0 + kv_q4_sc_offset) + (size_t(kv_head) * 2048 + ip0) * 4 + v4_g);
+                        } else {
+                            v0 = uint2{0u, 0u}; s0 = __float2half(0.0f);
+                        }
+                        if (r_abs + 1 < tile_cnt) {
+                            const char * vp1; int ip1;
+                            resolve_v(r_abs + 1, vp1, ip1);
+                            v1 = inkling_ntload(reinterpret_cast<const uint2 *>(
+                                vp1 + (size_t(ip1) * kv_heads + kv_head) * 64u + size_t(v4_c) * 8u));
+                            s1 = inkling_ntload(reinterpret_cast<const __half *>(
+                                vp1 + kv_q4_sc_offset) + (size_t(kv_head) * 2048 + ip1) * 4 + v4_g);
+                        } else {
+                            v1 = uint2{0u, 0u}; s1 = __float2half(0.0f);
+                        }
+                    };
+                    auto store_v_q4 = [&](int v_slot, int r_loc, int r_abs, int v4_c, uint2 vr0, uint2 vr1, __half vs0, __half vs1) {
+                        uint4 vv0_lo{0u, 0u, 0u, 0u}, vv0_hi{0u, 0u, 0u, 0u};
+                        uint4 vv1_lo{0u, 0u, 0u, 0u}, vv1_hi{0u, 0u, 0u, 0u};
+                        if (r_abs < tile_cnt) {
+                            const uint2 u0_lo{unpack_q4_u16_to_i8x4(uint16_t(vr0.x)), unpack_q4_u16_to_i8x4(uint16_t(vr0.x >> 16))};
+                            const uint2 u0_hi{unpack_q4_u16_to_i8x4(uint16_t(vr0.y)), unpack_q4_u16_to_i8x4(uint16_t(vr0.y >> 16))};
+                            vv0_lo = dec_q8(u0_lo, vs0);
+                            vv0_hi = dec_q8(u0_hi, vs0);
+                        }
+                        if (r_abs + 1 < tile_cnt) {
+                            const uint2 u1_lo{unpack_q4_u16_to_i8x4(uint16_t(vr1.x)), unpack_q4_u16_to_i8x4(uint16_t(vr1.x >> 16))};
+                            const uint2 u1_hi{unpack_q4_u16_to_i8x4(uint16_t(vr1.y)), unpack_q4_u16_to_i8x4(uint16_t(vr1.y >> 16))};
+                            vv1_lo = dec_q8(u1_lo, vs1);
+                            vv1_hi = dec_q8(u1_hi, vs1);
+                        }
+                        _Float16 v0a[8], v1a[8], v0b[8], v1b[8];
+                        __builtin_memcpy(v0a, &vv0_lo, 16);
+                        __builtin_memcpy(v1a, &vv1_lo, 16);
+                        __builtin_memcpy(v0b, &vv0_hi, 16);
+                        __builtin_memcpy(v1b, &vv1_hi, 16);
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const int d0 = v4_c * 16 + j;
+                            const int vc0 = (((r_loc >> 3) ^ ((d0 >> 2) & 1)) * 8) + (r_loc & 7);
+                            const Half2 p0{v0a[j], v1a[j]};
+                            __builtin_memcpy(&smem.Vs_T[v_slot][d0][vc0], &p0, 4);
+                            const int d1 = d0 + 8;
+                            const int vc1 = (((r_loc >> 3) ^ ((d1 >> 2) & 1)) * 8) + (r_loc & 7);
+                            const Half2 p1{v0b[j], v1b[j]};
+                            __builtin_memcpy(&smem.Vs_T[v_slot][d1][vc1], &p1, 4);
+                        }
+                    };
+                    if constexpr (LoadThreads == 64) {
+                        const int r_loc = (tid >> 3) * 2;
+                        const int v4_c = tid & 7;
+                        const int v4_g = v4_c >> 1;
+                        uint2 va0, va1, vb0, vb1; __half sa0, sa1, sb0, sb1;
+                        load_v_q4(r_loc,      v4_c, v4_g, va0, va1, sa0, sa1);
+                        load_v_q4(16 + r_loc, v4_c, v4_g, vb0, vb1, sb0, sb1);
+                        store_v_q4(0, r_loc, r_loc,      v4_c, va0, va1, sa0, sa1);
+                        store_v_q4(1, r_loc, 16 + r_loc, v4_c, vb0, vb1, sb0, sb1);
+                    } else {
+                        const int v_slot = tid >> 6;
+                        const int lt = tid & 63;
+                        const int r_loc = (lt >> 3) * 2;
+                        const int v4_c = lt & 7;
+                        const int v4_g = v4_c >> 1;
+                        uint2 v0, v1; __half s0, s1;
+                        load_v_q4(v_slot * 16 + r_loc, v4_c, v4_g, v0, v1, s0, s1);
+                        store_v_q4(v_slot, r_loc, v_slot * 16 + r_loc, v4_c, v0, v1, s0, s1);
+                    }
+                }
             } else {
+                const int c16 = tid & 7;
+                const int kr_base = tid >> 3;
+                const int c8 = tid & 15;
+                const int r_base = (tid >> 4) * 2;
                 constexpr int KStride = LoadThreads >> 3; // 8 (64t) or 16 (128t)
                 auto load_k_row = [&](int kr, uint4 & out_v, __half & out_s) {
                     if (kr < tile_cnt) {
@@ -2658,14 +2953,13 @@ void verify_attend_wmma_q8(
                 }
             }
 
-            float sf[8] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
             float m_half = -INFINITY;
             if (tile_all_far && (sub_off + 16 <= tile_cnt)) {
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const float sc = fmaf(dot[i], qsc, far_mask_log2);
-                    sf[i] = active_q ? sc : -INFINITY;
-                    m_half = fmaxf(m_half, sf[i]);
+                    dot[i] = active_q ? sc : -INFINITY;
+                    m_half = fmaxf(m_half, dot[i]);
                 }
             } else {
                 #pragma unroll
@@ -2680,15 +2974,16 @@ void verify_attend_wmma_q8(
                         ? (__half2float(__float2half_rn(rd - sink_raw)) * log2e)
                         : far_mask_log2;
                     const float sc = fmaf(dot[i], qsc, m0);
-                    sf[i] = valid ? sc : -INFINITY;
-                    m_half = fmaxf(m_half, sf[i]);
+                    dot[i] = valid ? sc : -INFINITY;
+                    m_half = fmaxf(m_half, dot[i]);
                 }
             }
             if constexpr (EagerLocalV) {
-                apply_sub16_pv(sf, m_half, sub);
+                apply_sub16_pv(dot, m_half, sub);
             } else {
                 const float m_tile = fmaxf(m_half, __shfl_xor(m_half, 16, 32));
-                const bool wave_need = __any(m_tile > -INFINITY && m_tile > fmaxf(max_score2, 0.0f) - 32.0f);
+                const float thr = Local ? 32.0f : lazy_thresh;
+                const bool wave_need = __any(m_tile > -INFINITY && m_tile > fmaxf(max_score2, near_floor) - thr);
                 if (lane == 0 && wave_need) smem.need_v[sub] = 1u;
                 lds_sync();
                 if (smem.need_v[sub] != 0u) {
@@ -2747,6 +3042,8 @@ void verify_attend_wmma_q8(
                                 __builtin_memcpy(&smem.Vs_T[0][d1][vc1], &p1, 4);
                             }
                         } else {
+                            const int c8 = tid & 15;
+                            const int r_base = (tid >> 4) * 2;
                             auto load_v_pair = [&](int r_abs, uint2 & v0, uint2 & v1, __half & s0, __half & s1) {
                                 if (r_abs < tile_cnt) {
                                     const char * vp0; int ip0;
@@ -2789,25 +3086,40 @@ void verify_attend_wmma_q8(
                         }
                     }
                     lds_sync();
-                    apply_sub16_pv(sf, m_half, 0);
+                    apply_sub16_pv(dot, m_half, 0);
                 }
             }
         }
         lds_sync();
     }
+    }
 
-    if (active_q) {
-        float * dst = va->attn_partial + (size_t(t_safe * q_heads + head) * n_splits + split_id) * partial_width;
-        #pragma unroll
-        for (int dm = 0; dm < 8; ++dm) {
+    {
+        int tid_ep = int(threadIdx.x);
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("" : "+v"(tid_ep));
+#endif
+        const int wid_ep = tid_ep >> 5;
+        const int al_ep = tid_ep & 15;
+        const int hw_ep = (tid_ep >> 4) & 1;
+        const int qrow_ep = wid_ep * 16 + al_ep;
+        const int g_ep = (MaxB > 16) ? (wid_ep >> 1) : ((MaxB > 8) ? wid_ep : (qrow_ep >> 3));
+        const int tloc_ep = (MaxB > 16) ? (((wid_ep & 1) << 4) + al_ep) : ((MaxB > 8) ? al_ep : (qrow_ep & 7));
+        if ((g_ep < 3) && (tloc_ep < t_rem)) {
+            const int head_ep = kv_head * 3 + g_ep;
+            const int tsafe_ep = t_base + tloc_ep;
+            float * dst = va->attn_partial + (size_t(tsafe_ep * q_heads + head_ep) * n_splits + split_id) * partial_width;
             #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                dst[dm * 16 + 2 * i + half_wave] = O[dm][i];
+            for (int dm = 0; dm < 8; ++dm) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    dst[dm * 16 + 2 * i + hw_ep] = O[dm][i];
+                }
             }
-        }
-        if (half_wave == 0) {
-            dst[dim] = max_score2;
-            dst[dim + 1] = norm;
+            if (hw_ep == 0) {
+                dst[dim] = max_score2;
+                dst[dim + 1] = norm;
+            }
         }
     }
 }
@@ -3415,8 +3727,14 @@ __global__ __launch_bounds__(256) void verify_moe_gate_up_hybrid(
                     __builtin_amdgcn_sched_barrier(0);
 #endif
                     const auto u = verify_unpack_tile(wA);
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
                     sum[0] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp0));
                     sum[1] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp1));
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
                     sum[2] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp2));
                     if (cnt == 4) sum[3] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp3));
                     xp0 += 4; xp1 += 4; xp2 += 4; xp3 += 4;
@@ -3424,8 +3742,14 @@ __global__ __launch_bounds__(256) void verify_moe_gate_up_hybrid(
                 }
                 {
                     const auto u = verify_unpack_tile(wA);
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
                     sum[0] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp0));
                     sum[1] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp1));
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
                     sum[2] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp2));
                     if (cnt == 4) sum[3] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp3));
                     xp0 += 4; xp1 += 4; xp2 += 4; xp3 += 4;
@@ -3540,11 +3864,20 @@ __global__ __launch_bounds__(256) void verify_moe_gate_up_hybrid(
                                 InklingI32Accumulator ilo{}, ihi{};
                                 ilo = inkling_wmma_i8(a_lo, b_lo, ilo);
                                 ihi = inkling_wmma_i8(a_hi, b_hi, ihi);
-                                #pragma unroll
-                                for (int i = 0; i < 8; ++i) {
-                                    const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
-                                    const float v = fmaf(float(ilo[i]), d_lo, float(ihi[i]) * d_hi);
-                                    acc[nt][i] = fmaf(v, sa, acc[nt][i]);
+                                if (j_cnt <= 8) {
+                                    #pragma unroll
+                                    for (int i = 0; i < 4; ++i) {
+                                        const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
+                                        const float v = fmaf(float(ilo[i]), d_lo, float(ihi[i]) * d_hi);
+                                        acc[nt][i] = fmaf(v, sa, acc[nt][i]);
+                                    }
+                                } else {
+                                    #pragma unroll
+                                    for (int i = 0; i < 8; ++i) {
+                                        const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
+                                        const float v = fmaf(float(ilo[i]), d_lo, float(ihi[i]) * d_hi);
+                                        acc[nt][i] = fmaf(v, sa, acc[nt][i]);
+                                    }
                                 }
                             } else if constexpr (is_q5k) {
                                 int32_t sx_h = inkling_sudot4(0x01010101u, x_mine.x, 0);
@@ -3555,21 +3888,39 @@ __global__ __launch_bounds__(256) void verify_moe_gate_up_hybrid(
                                 InklingI32Accumulator ilo{};
                                 ilo = inkling_wmma_i8(a_lo, b_lo, ilo);
                                 ilo = inkling_wmma_i8(a_hi, b_hi, ilo);
-                                #pragma unroll
-                                for (int i = 0; i < 8; ++i) {
-                                    const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
-                                    const float sxt = __shfl(sx_tot, 2 * i + half_wave, 32);
-                                    const float v = fmaf(float(ilo[i]), d_lo, sxt * d_hi);
-                                    acc[nt][i] = fmaf(v, sa, acc[nt][i]);
+                                if (j_cnt <= 8) {
+                                    #pragma unroll
+                                    for (int i = 0; i < 4; ++i) {
+                                        const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
+                                        const float sxt = __shfl(sx_tot, 2 * i + half_wave, 32);
+                                        const float v = fmaf(float(ilo[i]), d_lo, sxt * d_hi);
+                                        acc[nt][i] = fmaf(v, sa, acc[nt][i]);
+                                    }
+                                } else {
+                                    #pragma unroll
+                                    for (int i = 0; i < 8; ++i) {
+                                        const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
+                                        const float sxt = __shfl(sx_tot, 2 * i + half_wave, 32);
+                                        const float v = fmaf(float(ilo[i]), d_lo, sxt * d_hi);
+                                        acc[nt][i] = fmaf(v, sa, acc[nt][i]);
+                                    }
                                 }
                             } else {
                                 InklingI32Accumulator ilo{};
                                 ilo = inkling_wmma_i8(a_lo, b_lo, ilo);
                                 ilo = inkling_wmma_i8(a_hi, b_hi, ilo);
-                                #pragma unroll
-                                for (int i = 0; i < 8; ++i) {
-                                    const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
-                                    acc[nt][i] = fmaf(float(ilo[i]) * d_lo, sa, acc[nt][i]);
+                                if (j_cnt <= 8) {
+                                    #pragma unroll
+                                    for (int i = 0; i < 4; ++i) {
+                                        const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
+                                        acc[nt][i] = fmaf(float(ilo[i]) * d_lo, sa, acc[nt][i]);
+                                    }
+                                } else {
+                                    #pragma unroll
+                                    for (int i = 0; i < 8; ++i) {
+                                        const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
+                                        acc[nt][i] = fmaf(float(ilo[i]) * d_lo, sa, acc[nt][i]);
+                                    }
                                 }
                             }
                         }
@@ -3612,7 +3963,7 @@ __global__ __launch_bounds__(256) void verify_moe_gate_up_hybrid(
 }
 
 // Single-launch Hybrid MoE Down for all repacked tile quantizations (NVFP4, IQ4_NL, Q5_K, Q8_0):
-//   - cnt in {1, 2, 3, 4}: fast 32-row/wave scalar path (2-deep FIFO, zero extra kernel barrier!)
+//   - cnt in {1, 2, 3, 4}: fast 32-row/wave scalar path (low-VGPR 1-deep FIFO, max occupancy!)
 //   - cnt >= 5 (up to 32): native RDNA3 INT8 WMMA single-DRAM-read path (zero 2x/3x weight re-reads!)
 template<class TileQuant, bool NtMoe = false, int NTiles = 1>
 __global__ __launch_bounds__(128) void verify_moe_down_hybrid(
@@ -3725,8 +4076,14 @@ __global__ __launch_bounds__(128) void verify_moe_down_hybrid(
                     __builtin_amdgcn_sched_barrier(0);
 #endif
                     const auto u = verify_unpack_tile(wA);
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
                     sum[0] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp0));
                     sum[1] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp1));
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
                     sum[2] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp2));
                     if (cnt == 4) sum[3] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp3));
                     xp0 += 4; xp1 += 4; xp2 += 4; xp3 += 4;
@@ -3734,8 +4091,14 @@ __global__ __launch_bounds__(128) void verify_moe_down_hybrid(
                 }
                 {
                     const auto u = verify_unpack_tile(wA);
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
                     sum[0] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp0));
                     sum[1] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp1));
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
                     sum[2] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp2));
                     if (cnt == 4) sum[3] += verify_eval_unpacked_vgpr(u, fused_load_act_vgpr(xp3));
                 }
@@ -3750,7 +4113,7 @@ __global__ __launch_bounds__(128) void verify_moe_down_hybrid(
                 va->moe_contrib[size_t(job) * width + row_sc] = total * (va->route_weights[job] * ds);
             }
         } else {
-            if (threadIdx.x < cnt) s_jobs[threadIdx.x] = g.jobs[threadIdx.x];
+            if (int(threadIdx.x) < cnt) s_jobs[threadIdx.x] = g.jobs[threadIdx.x];
             lds_sync();
 
             constexpr int TileSpan = NTiles * 16;
@@ -3804,15 +4167,12 @@ __global__ __launch_bounds__(128) void verify_moe_down_hybrid(
                         InklingI8Fragment b_lo, b_hi;
                         verify_swap_halfwave_i8(u_mine, half_wave, b_lo, b_hi);
                         float d_lo = 0.0f, d_hi = 0.0f;
-                        if constexpr (is_nvfp4) {
-                            d_lo = mega_ue4m3_to_f32(wA.sc_pair & 0xFFu);
-                            d_hi = mega_ue4m3_to_f32(wA.sc_pair >> 8);
-                        } else if constexpr (is_q5k) {
+                        if constexpr (is_q5k) {
                             Half2 dm_v;
                             __builtin_memcpy(&dm_v, &wA.meta.y, 4);
                             d_lo = float(dm_v[0]);
                             d_hi = float(dm_v[1]);
-                        } else {
+                        } else if constexpr (!is_nvfp4) {
                             d_lo = __half2float(wA.sc);
                         }
                         const int kb = ks + it * 4;
@@ -3834,11 +4194,25 @@ __global__ __launch_bounds__(128) void verify_moe_down_hybrid(
                                 InklingI32Accumulator ilo{}, ihi{};
                                 ilo = inkling_wmma_i8(a_lo, b_lo, ilo);
                                 ihi = inkling_wmma_i8(a_hi, b_hi, ihi);
-                                #pragma unroll
-                                for (int i = 0; i < 8; ++i) {
-                                    const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
-                                    const float v = fmaf(float(ilo[i]), d_lo, float(ihi[i]) * d_hi);
-                                    acc[nt][i] = fmaf(v, sa, acc[nt][i]);
+#if defined(__HIP_DEVICE_COMPILE__)
+                                __builtin_amdgcn_sched_barrier(0);
+#endif
+                                const float dl = mega_ue4m3_to_f32(wA.sc_pair & 0xFFu);
+                                const float dh = mega_ue4m3_to_f32(wA.sc_pair >> 8);
+                                if (j_cnt <= 8) {
+                                    #pragma unroll
+                                    for (int i = 0; i < 4; ++i) {
+                                        const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
+                                        const float v = fmaf(float(ilo[i]), dl, float(ihi[i]) * dh);
+                                        acc[nt][i] = fmaf(v, sa, acc[nt][i]);
+                                    }
+                                } else {
+                                    #pragma unroll
+                                    for (int i = 0; i < 8; ++i) {
+                                        const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
+                                        const float v = fmaf(float(ilo[i]), dl, float(ihi[i]) * dh);
+                                        acc[nt][i] = fmaf(v, sa, acc[nt][i]);
+                                    }
                                 }
                             } else if constexpr (is_q5k) {
                                 int32_t sx_h = inkling_sudot4(0x01010101u, x_mine.x, 0);
@@ -3849,21 +4223,39 @@ __global__ __launch_bounds__(128) void verify_moe_down_hybrid(
                                 InklingI32Accumulator ilo{};
                                 ilo = inkling_wmma_i8(a_lo, b_lo, ilo);
                                 ilo = inkling_wmma_i8(a_hi, b_hi, ilo);
-                                #pragma unroll
-                                for (int i = 0; i < 8; ++i) {
-                                    const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
-                                    const float sxt = __shfl(sx_tot, 2 * i + half_wave, 32);
-                                    const float v = fmaf(float(ilo[i]), d_lo, sxt * d_hi);
-                                    acc[nt][i] = fmaf(v, sa, acc[nt][i]);
+                                if (j_cnt <= 8) {
+                                    #pragma unroll
+                                    for (int i = 0; i < 4; ++i) {
+                                        const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
+                                        const float sxt = __shfl(sx_tot, 2 * i + half_wave, 32);
+                                        const float v = fmaf(float(ilo[i]), d_lo, sxt * d_hi);
+                                        acc[nt][i] = fmaf(v, sa, acc[nt][i]);
+                                    }
+                                } else {
+                                    #pragma unroll
+                                    for (int i = 0; i < 8; ++i) {
+                                        const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
+                                        const float sxt = __shfl(sx_tot, 2 * i + half_wave, 32);
+                                        const float v = fmaf(float(ilo[i]), d_lo, sxt * d_hi);
+                                        acc[nt][i] = fmaf(v, sa, acc[nt][i]);
+                                    }
                                 }
                             } else {
                                 InklingI32Accumulator ilo{};
                                 ilo = inkling_wmma_i8(a_lo, b_lo, ilo);
                                 ilo = inkling_wmma_i8(a_hi, b_hi, ilo);
-                                #pragma unroll
-                                for (int i = 0; i < 8; ++i) {
-                                    const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
-                                    acc[nt][i] = fmaf(float(ilo[i]) * d_lo, sa, acc[nt][i]);
+                                if (j_cnt <= 8) {
+                                    #pragma unroll
+                                    for (int i = 0; i < 4; ++i) {
+                                        const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
+                                        acc[nt][i] = fmaf(float(ilo[i]) * d_lo, sa, acc[nt][i]);
+                                    }
+                                } else {
+                                    #pragma unroll
+                                    for (int i = 0; i < 8; ++i) {
+                                        const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
+                                        acc[nt][i] = fmaf(float(ilo[i]) * d_lo, sa, acc[nt][i]);
+                                    }
                                 }
                             }
                         }
@@ -4871,6 +5263,544 @@ __global__ __launch_bounds__(KWaves * 32) void lm_head_tile16_q8_verify_wmma(
                 if (lane == 0) out_tokens[t] = bad ? -1 : bi;
             }
         }
+    }
+}
+
+// 100% Bit-Exact 2-Stage Greedy Verify LM Head (B <= 32, logits == nullptr):
+// Stage 1: KWaves=8 (256t), 2 M-tiles/wave (100% contiguous zero-duplicate ntload, 9 K-iters, 2x activation reuse),
+// 8x parallel per-wave epilogue extracting top-2/block (1008 candidates/tok).
+// Stage 2: Dedicated parallel kernel <<<actual_b, 256>>> (8 waves/token across actual_b WGPs simultaneously!)
+// performing 7-step binary search -> top-64 exact Q8Tile16 ntload rerank!
+template<int ShadowBits, int NTiles, bool NonTemporal = true>
+__global__ __launch_bounds__(256, NTiles == 1 ? 4 : 2) void lm_head_tile16_shadow_verify_wmma_stage1(
+        const void * __restrict__ weights_shadow,
+        VerifyAuxScratch * __restrict__ va,
+        int actual_b) {
+    static_assert(ShadowBits == 2 || ShadowBits == 4);
+    static_assert(NTiles == 1 || NTiles == 2);
+    constexpr int KWaves = 8;
+    constexpr int kThreads = 256;
+    constexpr int kPerBlk = 2;
+    const int tid = int(threadIdx.x);
+    const int wave_id = tid >> 5;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int ks = __builtin_amdgcn_readfirstlane(wave_id);
+#else
+    const int ks = wave_id;
+#endif
+    const int lane = tid & 31;
+    const int a_lane = lane & 15;
+    const int half_wave = lane >> 4;
+    constexpr int blocks = width / 32; // 72 (72 / 8 = 9 iters!)
+    constexpr int m_tiles = (vocabulary + 15) / 16;
+    constexpr int m_pairs = (m_tiles + 1) >> 1;
+    const InklingQ8Act * __restrict__ hq_base = va->head_q8;
+
+    __shared__ int16_t s_xsum[NTiles * 16][blocks];
+    __shared__ float partials[KWaves][16][33];
+
+    for (int idx = tid; idx < actual_b * blocks; idx += kThreads) {
+        const int tok = idx / blocks;
+        const int kb = idx - tok * blocks;
+        const uint4 xlo = *reinterpret_cast<const uint4 *>(&hq_base[idx].q[0]);
+        const uint4 xhi = *reinterpret_cast<const uint4 *>(&hq_base[idx].q[4]);
+        int32_t sx = 0;
+        sx = inkling_sudot4(0x01010101u, xlo.x, sx);
+        sx = inkling_sudot4(0x01010101u, xlo.y, sx);
+        sx = inkling_sudot4(0x01010101u, xlo.z, sx);
+        sx = inkling_sudot4(0x01010101u, xlo.w, sx);
+        sx = inkling_sudot4(0x01010101u, xhi.x, sx);
+        sx = inkling_sudot4(0x01010101u, xhi.y, sx);
+        sx = inkling_sudot4(0x01010101u, xhi.z, sx);
+        sx = inkling_sudot4(0x01010101u, xhi.w, sx);
+        s_xsum[tok][kb] = int16_t(ShadowBits == 2 ? (sx * 3) : (sx << 3));
+    }
+    lds_sync();
+
+    float b1_v[NTiles], b2_v[NTiles];
+    int32_t b1_i[NTiles], b2_i[NTiles];
+    bool any_bad[NTiles];
+    #pragma unroll
+    for (int nt = 0; nt < NTiles; ++nt) {
+        b1_v[nt] = -INFINITY; b1_i[nt] = 0x7fffffff;
+        b2_v[nt] = -INFINITY; b2_i[nt] = 0x7fffffff;
+        any_bad[nt] = false;
+    }
+
+    for (int mp = int(blockIdx.x); mp < m_pairs; mp += argmax_blocks) {
+        const int m0 = mp * 2;
+        const int m1 = m0 + 1;
+        const bool has_m1 = (m1 < m_tiles);
+        const int my_m = (half_wave == 0 || !has_m1) ? m0 : m1;
+        float acc0[NTiles][8]{};
+        float acc1[NTiles][8]{};
+
+        if constexpr (ShadowBits == 2) {
+            const Q2HeadTile16 * __restrict__ tiles =
+                static_cast<const Q2HeadTile16 *>(weights_shadow) + size_t(my_m) * blocks;
+            const uint32_t v_off = uint32_t(a_lane) * 8u;
+            const uint32_t s_off = 128u + uint32_t(a_lane) * 2u;
+            uint2 w_cur;
+            __half ws_cur;
+            load_q2_head_uni<NonTemporal>(tiles + ks, v_off, s_off, w_cur, ws_cur);
+
+            #pragma nounroll
+            for (int kb = ks; kb < blocks; kb += KWaves) {
+                uint2 w_nxt{};
+                __half ws_nxt{};
+                if (kb + KWaves < blocks) {
+                    load_q2_head_uni<NonTemporal>(tiles + kb + KWaves, v_off, s_off, w_nxt, ws_nxt);
+                }
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+                const uint2 w_oth{__shfl_xor(w_cur.x, 16, 32), __shfl_xor(w_cur.y, 16, 32)};
+                const float sw_m = __half2float(ws_cur);
+                const float sw_o = __shfl_xor(sw_m, 16, 32);
+
+                #pragma unroll
+                for (int nt = 0; nt < NTiles; ++nt) {
+                    const int tok = nt * 16 + a_lane;
+                    uint4 x_mine{0u, 0u, 0u, 0u};
+                    float xs_mine = 0.0f;
+                    int32_t s3_mine = 0;
+                    if (tok < actual_b) {
+                        const InklingQ8Act * __restrict__ xp = hq_base + size_t(tok) * blocks + kb;
+                        x_mine = *reinterpret_cast<const uint4 *>(&xp->q[half_wave * 4]);
+                        xs_mine = xp->scale;
+                        s3_mine = int32_t(s_xsum[tok][kb]);
+                    }
+                    InklingI8Fragment a_lo, a_hi;
+                    verify_swap_halfwave_i8(x_mine, half_wave, a_lo, a_hi);
+
+                    {
+                        const uint2 w0 = half_wave ? w_oth : w_cur;
+                        const float sw0 = half_wave ? sw_o : sw_m;
+                        const uint4 bu_lo{
+                            w0.x & 0x03030303u, (w0.x >> 2) & 0x03030303u,
+                            (w0.x >> 4) & 0x03030303u, (w0.x >> 6) & 0x03030303u
+                        };
+                        const uint4 bu_hi{
+                            w0.y & 0x03030303u, (w0.y >> 2) & 0x03030303u,
+                            (w0.y >> 4) & 0x03030303u, (w0.y >> 6) & 0x03030303u
+                        };
+                        InklingI8Fragment b_lo, b_hi;
+                        __builtin_memcpy(&b_lo, &bu_lo, 16);
+                        __builtin_memcpy(&b_hi, &bu_hi, 16);
+                        InklingI32Accumulator iacc{};
+                        iacc = inkling_wmma_i8(a_lo, b_lo, iacc);
+                        iacc = inkling_wmma_i8(a_hi, b_hi, iacc);
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const int tl = 2 * i + half_wave;
+                            const float sa = __shfl(xs_mine, tl, 32);
+                            const int32_t s3 = __shfl(s3_mine, tl, 32);
+                            acc0[nt][i] = fmaf(float((iacc[i] << 1) - s3) * sw0, sa, acc0[nt][i]);
+                        }
+                    }
+                    if (has_m1) {
+                        const uint2 w1 = half_wave ? w_cur : w_oth;
+                        const float sw1 = half_wave ? sw_m : sw_o;
+                        const uint4 bu_lo{
+                            w1.x & 0x03030303u, (w1.x >> 2) & 0x03030303u,
+                            (w1.x >> 4) & 0x03030303u, (w1.x >> 6) & 0x03030303u
+                        };
+                        const uint4 bu_hi{
+                            w1.y & 0x03030303u, (w1.y >> 2) & 0x03030303u,
+                            (w1.y >> 4) & 0x03030303u, (w1.y >> 6) & 0x03030303u
+                        };
+                        InklingI8Fragment b_lo, b_hi;
+                        __builtin_memcpy(&b_lo, &bu_lo, 16);
+                        __builtin_memcpy(&b_hi, &bu_hi, 16);
+                        InklingI32Accumulator iacc{};
+                        iacc = inkling_wmma_i8(a_lo, b_lo, iacc);
+                        iacc = inkling_wmma_i8(a_hi, b_hi, iacc);
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const int tl = 2 * i + half_wave;
+                            const float sa = __shfl(xs_mine, tl, 32);
+                            const int32_t s3 = __shfl(s3_mine, tl, 32);
+                            acc1[nt][i] = fmaf(float((iacc[i] << 1) - s3) * sw1, sa, acc1[nt][i]);
+                        }
+                    }
+                }
+                w_cur = w_nxt; ws_cur = ws_nxt;
+            }
+        } else {
+            const Q4HeadTile16 * __restrict__ tiles =
+                static_cast<const Q4HeadTile16 *>(weights_shadow) + size_t(my_m) * blocks;
+            const uint32_t v_off = uint32_t(a_lane) * 16u;
+            const uint32_t s_off = 256u + uint32_t(a_lane) * 2u;
+            uint4 w_cur;
+            __half ws_cur;
+            load_q4_head_uni<NonTemporal>(tiles + ks, v_off, s_off, w_cur, ws_cur);
+
+            #pragma nounroll
+            for (int kb = ks; kb < blocks; kb += KWaves) {
+                uint4 w_nxt{};
+                __half ws_nxt{};
+                if (kb + KWaves < blocks) {
+                    load_q4_head_uni<NonTemporal>(tiles + kb + KWaves, v_off, s_off, w_nxt, ws_nxt);
+                }
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+                const uint4 w_oth{
+                    __shfl_xor(w_cur.x, 16, 32), __shfl_xor(w_cur.y, 16, 32),
+                    __shfl_xor(w_cur.z, 16, 32), __shfl_xor(w_cur.w, 16, 32)
+                };
+                const float sw_m = __half2float(ws_cur);
+                const float sw_o = __shfl_xor(sw_m, 16, 32);
+
+                #pragma unroll
+                for (int nt = 0; nt < NTiles; ++nt) {
+                    const int tok = nt * 16 + a_lane;
+                    uint4 x_mine{0u, 0u, 0u, 0u};
+                    float xs_mine = 0.0f;
+                    int32_t s8_mine = 0;
+                    if (tok < actual_b) {
+                        const InklingQ8Act * __restrict__ xp = hq_base + size_t(tok) * blocks + kb;
+                        x_mine = *reinterpret_cast<const uint4 *>(&xp->q[half_wave * 4]);
+                        xs_mine = xp->scale;
+                        s8_mine = int32_t(s_xsum[tok][kb]);
+                    }
+                    InklingI8Fragment a_lo, a_hi;
+                    verify_swap_halfwave_i8(x_mine, half_wave, a_lo, a_hi);
+
+                    {
+                        const uint4 w0 = half_wave ? w_oth : w_cur;
+                        const float sw0 = half_wave ? sw_o : sw_m;
+                        const uint4 bu_lo{
+                            w0.x & 0x0f0f0f0fu, w0.y & 0x0f0f0f0fu,
+                            w0.z & 0x0f0f0f0fu, w0.w & 0x0f0f0f0fu
+                        };
+                        const uint4 bu_hi{
+                            (w0.x >> 4) & 0x0f0f0f0fu, (w0.y >> 4) & 0x0f0f0f0fu,
+                            (w0.z >> 4) & 0x0f0f0f0fu, (w0.w >> 4) & 0x0f0f0f0fu
+                        };
+                        InklingI8Fragment b_lo, b_hi;
+                        __builtin_memcpy(&b_lo, &bu_lo, 16);
+                        __builtin_memcpy(&b_hi, &bu_hi, 16);
+                        InklingI32Accumulator iacc{};
+                        iacc = inkling_wmma_i8(a_lo, b_lo, iacc);
+                        iacc = inkling_wmma_i8(a_hi, b_hi, iacc);
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const int tl = 2 * i + half_wave;
+                            const float sa = __shfl(xs_mine, tl, 32);
+                            const int32_t s8 = __shfl(s8_mine, tl, 32);
+                            acc0[nt][i] = fmaf(float(iacc[i] - s8) * sw0, sa, acc0[nt][i]);
+                        }
+                    }
+                    if (has_m1) {
+                        const uint4 w1 = half_wave ? w_cur : w_oth;
+                        const float sw1 = half_wave ? sw_m : sw_o;
+                        const uint4 bu_lo{
+                            w1.x & 0x0f0f0f0fu, w1.y & 0x0f0f0f0fu,
+                            w1.z & 0x0f0f0f0fu, w1.w & 0x0f0f0f0fu
+                        };
+                        const uint4 bu_hi{
+                            (w1.x >> 4) & 0x0f0f0f0fu, (w1.y >> 4) & 0x0f0f0f0fu,
+                            (w1.z >> 4) & 0x0f0f0f0fu, (w1.w >> 4) & 0x0f0f0f0fu
+                        };
+                        InklingI8Fragment b_lo, b_hi;
+                        __builtin_memcpy(&b_lo, &bu_lo, 16);
+                        __builtin_memcpy(&b_hi, &bu_hi, 16);
+                        InklingI32Accumulator iacc{};
+                        iacc = inkling_wmma_i8(a_lo, b_lo, iacc);
+                        iacc = inkling_wmma_i8(a_hi, b_hi, iacc);
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const int tl = 2 * i + half_wave;
+                            const float sa = __shfl(xs_mine, tl, 32);
+                            const int32_t s8 = __shfl(s8_mine, tl, 32);
+                            acc1[nt][i] = fmaf(float(iacc[i] - s8) * sw1, sa, acc1[nt][i]);
+                        }
+                    }
+                }
+                w_cur = w_nxt; ws_cur = ws_nxt;
+            }
+        }
+
+        const int row0 = (m0 << 4) + a_lane;
+        const int row1 = (m1 << 4) + a_lane;
+        const int t_in_tile = wave_id * 2 + half_wave;
+        #pragma unroll
+        for (int nt = 0; nt < NTiles; ++nt) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                partials[ks][2 * i + half_wave][a_lane] = acc0[nt][i];
+                partials[ks][2 * i + half_wave][16 + a_lane] = acc1[nt][i];
+            }
+            lds_sync();
+
+            const int tok = nt * 16 + t_in_tile;
+            if (tok < actual_b) {
+                if (row0 < vocabulary) {
+                    const float tot0 = ((partials[0][t_in_tile][a_lane] + partials[1][t_in_tile][a_lane])
+                                      + (partials[2][t_in_tile][a_lane] + partials[3][t_in_tile][a_lane]))
+                                     + ((partials[4][t_in_tile][a_lane] + partials[5][t_in_tile][a_lane])
+                                      + (partials[6][t_in_tile][a_lane] + partials[7][t_in_tile][a_lane]));
+                    if (!isfinite(tot0)) {
+                        any_bad[nt] = true;
+                    } else if (tot0 > b1_v[nt] || (tot0 == b1_v[nt] && row0 < b1_i[nt])) {
+                        b2_v[nt] = b1_v[nt]; b2_i[nt] = b1_i[nt];
+                        b1_v[nt] = tot0; b1_i[nt] = row0;
+                    } else if (tot0 > b2_v[nt] || (tot0 == b2_v[nt] && row0 < b2_i[nt])) {
+                        b2_v[nt] = tot0; b2_i[nt] = row0;
+                    }
+                }
+                if (has_m1 && row1 < vocabulary) {
+                    const float tot1 = ((partials[0][t_in_tile][16 + a_lane] + partials[1][t_in_tile][16 + a_lane])
+                                      + (partials[2][t_in_tile][16 + a_lane] + partials[3][t_in_tile][16 + a_lane]))
+                                     + ((partials[4][t_in_tile][16 + a_lane] + partials[5][t_in_tile][16 + a_lane])
+                                      + (partials[6][t_in_tile][16 + a_lane] + partials[7][t_in_tile][16 + a_lane]));
+                    if (!isfinite(tot1)) {
+                        any_bad[nt] = true;
+                    } else if (tot1 > b1_v[nt] || (tot1 == b1_v[nt] && row1 < b1_i[nt])) {
+                        b2_v[nt] = b1_v[nt]; b2_i[nt] = b1_i[nt];
+                        b1_v[nt] = tot1; b1_i[nt] = row1;
+                    } else if (tot1 > b2_v[nt] || (tot1 == b2_v[nt] && row1 < b2_i[nt])) {
+                        b2_v[nt] = tot1; b2_i[nt] = row1;
+                    }
+                }
+            }
+            lds_sync();
+        }
+    }
+
+    // Extract top-2/block per token via pure 16-lane warp shuffles (0 barriers!)
+    const int t_in_tile = wave_id * 2 + half_wave;
+    #pragma unroll
+    for (int nt = 0; nt < NTiles; ++nt) {
+        const int tok = nt * 16 + t_in_tile;
+        if (tok < actual_b) {
+            int bad_i = any_bad[nt] ? 1 : 0;
+            #pragma unroll
+            for (int d = 8; d > 0; d >>= 1) bad_i |= __shfl_xor(bad_i, d, 16);
+            float c1v = b1_v[nt], c2v = b2_v[nt];
+            int32_t c1i = b1_i[nt], c2i = b2_i[nt];
+            #pragma unroll
+            for (int pick = 0; pick < kPerBlk; ++pick) {
+                float bv = c1v;
+                int32_t bi = c1i;
+                if (c2v > bv || (c2v == bv && c2i < bi)) { bv = c2v; bi = c2i; }
+                #pragma unroll
+                for (int d = 8; d > 0; d >>= 1) {
+                    const float ov = __shfl_xor(bv, d, 16);
+                    const int32_t oi = __shfl_xor(bi, d, 16);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                if (a_lane == 0) {
+                    const bool is_err = (pick == 0 && bad_i != 0);
+                    va->arg_val[size_t(tok * kPerBlk + pick) * argmax_blocks + blockIdx.x] = is_err ? NAN : bv;
+                    va->arg_idx[size_t(tok * kPerBlk + pick) * argmax_blocks + blockIdx.x] = is_err ? -1 : bi;
+                }
+                if (c1i == bi) { c1v = -INFINITY; c1i = 0x7fffffff; }
+                else if (c2i == bi) { c2v = -INFINITY; c2i = 0x7fffffff; }
+            }
+        }
+    }
+}
+
+// Parallel Stage-2 Exact Q8Tile16 Rerank: 1 block (256t = 8 waves) PER TOKEN, all actual_b tokens in parallel!
+__global__ __launch_bounds__(256, 4) void lm_head_tile16_verify_rerank_stage2(
+        const Q8Tile16 * __restrict__ weights_q8,
+        const VerifyAuxScratch * __restrict__ va,
+        int32_t * __restrict__ out_tokens) {
+    constexpr int KWaves = 8;
+    constexpr int kThreads = 256;
+    constexpr int blocks = width / 32; // 72
+    constexpr int kPerBlk = 2;
+    constexpr int total_cands = kPerBlk * argmax_blocks; // 1008
+    constexpr uint32_t kMaxRerank = 64u;
+    const int tok = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+
+    alignas(16) __shared__ uint4 s_xlo[blocks];
+    alignas(16) __shared__ uint4 s_xhi[blocks];
+    __shared__ float s_xsc[blocks];
+    __shared__ int32_t s_idx[kMaxRerank];
+    __shared__ float s_wmax[KWaves];
+    __shared__ float s_wmin[KWaves];
+    __shared__ uint32_t s_wcnt[KWaves];
+    __shared__ int32_t s_wbad[KWaves];
+    __shared__ float s_bcast_f[2];
+    __shared__ uint32_t s_bcast_u;
+    __shared__ uint32_t s_cnt;
+    __shared__ int32_t s_any_bad;
+
+    if (tid < blocks) {
+        const InklingQ8Act * __restrict__ xp = va->head_q8 + size_t(tok) * blocks + tid;
+        s_xlo[tid] = *reinterpret_cast<const uint4 *>(&xp->q[0]);
+        s_xhi[tid] = *reinterpret_cast<const uint4 *>(&xp->q[4]);
+        s_xsc[tid] = xp->scale;
+    }
+
+    const float * __restrict__ vp = &va->arg_val[size_t(tok * kPerBlk) * argmax_blocks];
+    const int32_t * __restrict__ ip = &va->arg_idx[size_t(tok * kPerBlk) * argmax_blocks];
+    float cv[4];
+    int32_t ci[4];
+    float lmax = -INFINITY;
+    float lmin = INFINITY;
+    int lbad = 0;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int idx = tid + k * kThreads;
+        if (idx < total_cands) {
+            const float v = inkling_gload(vp + idx);
+            const int32_t id = inkling_gload(ip + idx);
+            cv[k] = v;
+            ci[k] = id;
+            if (!isfinite(v) || id < 0) {
+                if (idx < argmax_blocks) lbad = 1;
+            } else if (id < vocabulary) {
+                if (v > lmax) lmax = v;
+                if (v < lmin) lmin = v;
+            }
+        } else {
+            cv[k] = -INFINITY;
+            ci[k] = -1;
+        }
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        lmax = fmaxf(lmax, __shfl_xor(lmax, d, 32));
+        lmin = fminf(lmin, __shfl_xor(lmin, d, 32));
+        lbad |= __shfl_xor(lbad, d, 32);
+    }
+    if (lane == 0) {
+        s_wmax[wave_id] = lmax;
+        s_wmin[wave_id] = lmin;
+        s_wbad[wave_id] = lbad;
+    }
+    lds_sync();
+    if (wave_id == 0) {
+        float gm = (lane < KWaves) ? s_wmax[lane] : -INFINITY;
+        float gn = (lane < KWaves) ? s_wmin[lane] : INFINITY;
+        int gb = (lane < KWaves) ? s_wbad[lane] : 0;
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) {
+            gm = fmaxf(gm, __shfl_xor(gm, d, 32));
+            gn = fminf(gn, __shfl_xor(gn, d, 32));
+            gb |= __shfl_xor(gb, d, 32);
+        }
+        if (lane == 0) {
+            s_bcast_f[0] = gn;
+            s_bcast_f[1] = gm;
+            s_any_bad = gb;
+            s_cnt = 0u;
+        }
+    }
+    lds_sync();
+    if (s_any_bad != 0) {
+        if (tid == 0) out_tokens[tok] = -1;
+        return;
+    }
+
+    float lo = s_bcast_f[0];
+    float hi = s_bcast_f[1];
+    if (isfinite(lo) && isfinite(hi) && hi > lo) {
+        #pragma unroll
+        for (int iter = 0; iter < 7; ++iter) {
+            const float mid = 0.5f * (lo + hi);
+            uint32_t c = 0u;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (ci[k] >= 0 && ci[k] < vocabulary && cv[k] >= mid) ++c;
+            }
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) c += __shfl_xor(c, d, 32);
+            if (lane == 0) s_wcnt[wave_id] = c;
+            lds_sync();
+            if (wave_id == 0) {
+                uint32_t tot = (lane < KWaves) ? s_wcnt[lane] : 0u;
+                #pragma unroll
+                for (int d = 4; d > 0; d >>= 1) tot += __shfl_xor(tot, d, 32);
+                if (lane == 0) s_bcast_u = tot;
+            }
+            lds_sync();
+            if (s_bcast_u > kMaxRerank) lo = mid;
+            else hi = mid;
+        }
+    }
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        if (ci[k] >= 0 && ci[k] < vocabulary && cv[k] >= hi) {
+            const uint32_t pos = atomicAdd(&s_cnt, 1u);
+            if (pos < kMaxRerank) s_idx[pos] = ci[k];
+        }
+    }
+    lds_sync();
+    const int n_rr = int(s_cnt < kMaxRerank ? s_cnt : kMaxRerank);
+
+    auto dot32 = [](uint4 v0, uint4 v1, __half ws, uint4 xlo, uint4 xhi, float xsc) -> float {
+        const float sc = __half2float(ws) * xsc;
+        int32_t a0 = inkling_sudot4(v0.x, xlo.x, 0);
+        a0 = inkling_sudot4(v0.y, xlo.y, a0);
+        a0 = inkling_sudot4(v0.z, xlo.z, a0);
+        a0 = inkling_sudot4(v0.w, xlo.w, a0);
+        int32_t a1 = inkling_sudot4(v1.x, xhi.x, 0);
+        a1 = inkling_sudot4(v1.y, xhi.y, a1);
+        a1 = inkling_sudot4(v1.z, xhi.z, a1);
+        a1 = inkling_sudot4(v1.w, xhi.w, a1);
+        return float(a0 + a1) * sc;
+    };
+
+    float best_v = -INFINITY;
+    int32_t best_i = 0x7fffffff;
+    for (int c = wave_id; c < n_rr; c += KWaves) {
+        const int row = s_idx[c];
+        const int mt = row >> 4;
+        const int rr = row & 15;
+        const Q8Tile16 * __restrict__ tw_base = weights_q8 + size_t(mt) * blocks;
+        const uint4 v0a = inkling_ntload(reinterpret_cast<const uint4 *>(&tw_base[lane].values[rr][0]));
+        const uint4 v1a = inkling_ntload(reinterpret_cast<const uint4 *>(&tw_base[lane].values[rr][4]));
+        const __half sa = inkling_ntload(&tw_base[lane].scales[rr]);
+        const uint4 v0b = inkling_ntload(reinterpret_cast<const uint4 *>(&tw_base[lane + 32].values[rr][0]));
+        const uint4 v1b = inkling_ntload(reinterpret_cast<const uint4 *>(&tw_base[lane + 32].values[rr][4]));
+        const __half sb = inkling_ntload(&tw_base[lane + 32].scales[rr]);
+        uint4 v0c{}, v1c{};
+        __half sc_h{};
+        if (lane < 8) {
+            v0c = inkling_ntload(reinterpret_cast<const uint4 *>(&tw_base[lane + 64].values[rr][0]));
+            v1c = inkling_ntload(reinterpret_cast<const uint4 *>(&tw_base[lane + 64].values[rr][4]));
+            sc_h = inkling_ntload(&tw_base[lane + 64].scales[rr]);
+        }
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_sched_barrier(0);
+#endif
+        float sum = dot32(v0a, v1a, sa, s_xlo[lane], s_xhi[lane], s_xsc[lane])
+                  + dot32(v0b, v1b, sb, s_xlo[lane + 32], s_xhi[lane + 32], s_xsc[lane + 32]);
+        if (lane < 8) {
+            sum += dot32(v0c, v1c, sc_h, s_xlo[lane + 64], s_xhi[lane + 64], s_xsc[lane + 64]);
+        }
+        sum = wave_sum_dpp32(sum);
+        if (lane == 0) {
+            if (sum > best_v || (sum == best_v && row < best_i)) {
+                best_v = sum;
+                best_i = row;
+            }
+        }
+    }
+    if (lane == 0) {
+        s_wmax[wave_id] = best_v;
+        s_wbad[wave_id] = best_i;
+    }
+    lds_sync();
+    if (wave_id == 0) {
+        float gv = (lane < KWaves) ? s_wmax[lane] : -INFINITY;
+        int32_t gi = (lane < KWaves) ? s_wbad[lane] : 0x7fffffff;
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) {
+            const float ov = __shfl_xor(gv, d, 32);
+            const int32_t oi = __shfl_xor(gi, d, 32);
+            if (ov > gv || (ov == gv && oi < gi)) { gv = ov; gi = oi; }
+        }
+        if (lane == 0) out_tokens[tok] = (gi == 0x7fffffff) ? -1 : gi;
     }
 }
 

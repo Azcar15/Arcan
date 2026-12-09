@@ -70,6 +70,9 @@ struct alignas(16) DfPenaltyBuf {
     int32_t pen_ids[df_max_pen];
     int32_t pen_counts[df_max_pen];
     int32_t draft_tokens[df_max_verify];
+    uint16_t tree_masks[df_max_verify];
+    int32_t is_tree;
+    int32_t pad[3];
 };
 
 struct Q8 {
@@ -83,6 +86,19 @@ struct alignas(16) Q8Tile16 {
     __half scales[16];
 };
 static_assert(sizeof(Q8Tile16) == 544);
+
+// Shared Decoder shadow LM Head layouts (0 B extra VRAM: reuses Decoder's Q2HeadTile16 / Q4HeadTile16!)
+struct alignas(16) DfQ2HeadTile16 {
+    uint2  packed[16];  // 128 B: 16 rows x 32 2-bit codes q in {0,1,2,3} representing (2*q - 3)
+    __half scales[16];  // 32 B
+};
+static_assert(sizeof(DfQ2HeadTile16) == 160);
+
+struct alignas(16) DfQ4HeadTile16 {
+    uint32_t packed[16][4]; // 256 B: 16 rows x 32 4-bit unsigned u = q + 8 (lo nibs [0..15], hi nibs [16..31])
+    __half   scales[16];    // 32 B
+};
+static_assert(sizeof(DfQ4HeadTile16) == 288);
 
 // Group-16 symmetric 4-bit tile (offset-8 unsigned nibbles [1..15], 320 B = 5.0 bits/weight!)
 // Low nibble of byte k = w[k] + 8 (0..15), high nibble of byte k = w[16 + k] + 8 (16..31).
@@ -321,6 +337,54 @@ __device__ __forceinline__ void df_load_q4_tile16(
     } else {
         v_out = *reinterpret_cast<const uint4 *>(base + v_off);
         sc_out = *reinterpret_cast<const __half2 *>(base + s_off);
+    }
+}
+
+template<bool NonTemporal = true>
+__device__ __forceinline__ void df_load_q2_head_tile16(
+        const DfQ2HeadTile16 * __restrict__ tile, uint32_t v_off, uint32_t s_off,
+        uint2 & v_out, __half & s_out) {
+    const char * base = reinterpret_cast<const char *>(tile);
+    if constexpr (NonTemporal) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        using Vec2u = uint32_t __attribute__((ext_vector_type(2)));
+        const Vec2u v = __builtin_nontemporal_load(
+            (const Vec2u __attribute__((address_space(1))) *)(reinterpret_cast<const Vec2u *>(base + v_off)));
+        __builtin_memcpy(&v_out, &v, 8);
+        const uint16_t raw = __builtin_nontemporal_load(
+            (const uint16_t __attribute__((address_space(1))) *)(reinterpret_cast<const uint16_t *>(base + s_off)));
+        __builtin_memcpy(&s_out, &raw, 2);
+#else
+        v_out = *reinterpret_cast<const uint2 *>(base + v_off);
+        s_out = *reinterpret_cast<const __half *>(base + s_off);
+#endif
+    } else {
+        v_out = *reinterpret_cast<const uint2 *>(base + v_off);
+        s_out = *reinterpret_cast<const __half *>(base + s_off);
+    }
+}
+
+template<bool NonTemporal = true>
+__device__ __forceinline__ void df_load_q4_head_tile16(
+        const DfQ4HeadTile16 * __restrict__ tile, uint32_t v_off, uint32_t s_off,
+        uint4 & v_out, __half & s_out) {
+    const char * base = reinterpret_cast<const char *>(tile);
+    if constexpr (NonTemporal) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        using Vec4u = uint32_t __attribute__((ext_vector_type(4)));
+        const Vec4u v = __builtin_nontemporal_load(
+            (const Vec4u __attribute__((address_space(1))) *)(reinterpret_cast<const Vec4u *>(base + v_off)));
+        __builtin_memcpy(&v_out, &v, 16);
+        const uint16_t raw = __builtin_nontemporal_load(
+            (const uint16_t __attribute__((address_space(1))) *)(reinterpret_cast<const uint16_t *>(base + s_off)));
+        __builtin_memcpy(&s_out, &raw, 2);
+#else
+        v_out = *reinterpret_cast<const uint4 *>(base + v_off);
+        s_out = *reinterpret_cast<const __half *>(base + s_off);
+#endif
+    } else {
+        v_out = *reinterpret_cast<const uint4 *>(base + v_off);
+        s_out = *reinterpret_cast<const __half *>(base + s_off);
     }
 }
 
@@ -1355,9 +1419,6 @@ __global__ __launch_bounds__(256) void df_mlp_gate_up_swiglu_q8_wmma_kernel(
         }
         DfI8Frag a_lo, a_hi;
         df_swap_halfwave_i8(x_mine, half_wave, a_lo, a_hi);
-        float sa_arr[n_pairs];
-        #pragma unroll
-        for (int i = 0; i < n_pairs; ++i) sa_arr[i] = __shfl(xs_mine, 2 * i + half_wave, 32);
 
         {
             DfI8Frag b0_lo, b0_hi;
@@ -1367,9 +1428,16 @@ __global__ __launch_bounds__(256) void df_mlp_gate_up_swiglu_q8_wmma_kernel(
             iacc0 = df_wmma_i8(a_lo, b0_lo, iacc0);
             iacc0 = df_wmma_i8(a_hi, b0_hi, iacc0);
             #pragma unroll
-            for (int i = 0; i < n_pairs; ++i) acc0[i] = fmaf(float(iacc0[i]) * sw0, sa_arr[i], acc0[i]);
+            for (int i = 0; i < n_pairs; ++i) {
+                const float sa = __shfl(xs_mine, 2 * i + half_wave, 32);
+                acc0[i] = fmaf(float(iacc0[i]) * sw0, sa, acc0[i]);
+            }
         }
         {
+            float xs_m1 = xs_mine;
+#if defined(__HIP_DEVICE_COMPILE__)
+            asm volatile("" : "+v"(xs_m1));
+#endif
             DfI8Frag b1_lo, b1_hi;
             df_swap_halfwave_i8(w1_cur, half_wave, b1_lo, b1_hi);
             const float sw1 = __half2float(ws1_cur);
@@ -1377,7 +1445,10 @@ __global__ __launch_bounds__(256) void df_mlp_gate_up_swiglu_q8_wmma_kernel(
             iacc1 = df_wmma_i8(a_lo, b1_lo, iacc1);
             iacc1 = df_wmma_i8(a_hi, b1_hi, iacc1);
             #pragma unroll
-            for (int i = 0; i < n_pairs; ++i) acc1[i] = fmaf(float(iacc1[i]) * sw1, sa_arr[i], acc1[i]);
+            for (int i = 0; i < n_pairs; ++i) {
+                const float sa = __shfl(xs_m1, 2 * i + half_wave, 32);
+                acc1[i] = fmaf(float(iacc1[i]) * sw1, sa, acc1[i]);
+            }
         }
         w0_cur = w0_nxt; ws0_cur = ws0_nxt;
         w1_cur = w1_nxt; ws1_cur = ws1_nxt;
@@ -1652,8 +1723,27 @@ __global__ __launch_bounds__(256) void df_mlp_gate_up_swiglu_q4_wmma_kernel(
 // ---------------------------------------------------------------------------
 // 4. QK RMSNorm + NeoX RoPE (theta=10000) + Ring KV Commit + WMMA Split-K SWA
 // ---------------------------------------------------------------------------
+__constant__ static const float kDfRopeInvFreq[64] = {
+    1.0f, 0.865964353f, 0.749894202f, 0.649381638f,
+    0.562341332f, 0.486967534f, 0.421696514f, 0.365174115f,
+    0.316227764f, 0.273841977f, 0.237137377f, 0.2053525f,
+    0.177827939f, 0.153992653f, 0.133352146f, 0.115478195f,
+    0.100000001f, 0.0865964293f, 0.0749894232f, 0.0649381652f,
+    0.0562341325f, 0.0486967526f, 0.0421696492f, 0.0365174115f,
+    0.0316227749f, 0.0273841955f, 0.0237137377f, 0.0205352511f,
+    0.0177827943f, 0.0153992651f, 0.013335214f, 0.0115478197f,
+    0.00999999978f, 0.00865964312f, 0.00749894232f, 0.00649381615f,
+    0.00562341325f, 0.00486967526f, 0.00421696482f, 0.00365174119f,
+    0.00316227763f, 0.00273841969f, 0.00237137382f, 0.00205352507f,
+    0.00177827943f, 0.00153992651f, 0.00133352145f, 0.00115478202f,
+    0.00100000005f, 0.000865964335f, 0.000749894185f, 0.000649381604f,
+    0.000562341302f, 0.000486967532f, 0.000421696517f, 0.000365174114f,
+    0.000316227757f, 0.000273841957f, 0.00023713737f, 0.00020535251f,
+    0.00017782794f, 0.00015399266f, 0.00013335215f, 0.0001154782f,
+};
+
 __device__ __forceinline__ void df_rope_pair(float & lo, float & hi, int pos, int pair_idx) {
-    const float inv_freq = powf(df_rope_theta, -float(2 * pair_idx) / float(df_head_dim));
+    const float inv_freq = kDfRopeInvFreq[pair_idx];
     const float ang = float(pos) * inv_freq;
     float s, c;
     __sincosf(ang, &s, &c);
@@ -2755,6 +2845,536 @@ __global__ __launch_bounds__(256) void df_lm_head_top16_merge_kernel(
     }
 }
 
+// Fast 8-K-wave (256t) ZERO-DUPLICATE ntload 2-M-tile (32 rows/iter!) INT8-WMMA shared Decoder shadow LM Head
+// (Q2HeadTile16 = 144 MiB or Q4HeadTile16 = 259 MiB, 0 B extra VRAM!).
+// half_wave=0 loads tile m0 while half_wave=1 loads tile m1 -> 0 redundant ntload bytes, 2x fewer act loads & barriers!
+template<int PredCount, int ShadowBits>
+__global__ __launch_bounds__(256, (ShadowBits == 2 && PredCount <= 11) ? 8 : 4) void df_lm_head_top16_stage1_shadow_wmma_kernel(
+        const void * __restrict__ head_shadow, const DfQ8Act * __restrict__ pred_q8,
+        int valid_vocab, float * __restrict__ blk_vals, int32_t * __restrict__ blk_ids) {
+    static_assert(ShadowBits == 2 || ShadowBits == 4);
+    const int wave_id = threadIdx.x >> 5;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int ks = __builtin_amdgcn_readfirstlane(wave_id);
+#else
+    const int ks = wave_id;
+#endif
+    const int lane = threadIdx.x & 31;
+    const int a_lane = lane & 15;
+    const int half_wave = lane >> 4;
+    constexpr int blocks = df_width / 32; // 72 (72 / 8 = 9 iters!)
+    const int m_tiles = (valid_vocab + 15) / 16;
+    const int m_pairs = (m_tiles + 1) >> 1;
+
+    constexpr int n_pairs = (PredCount + 1) / 2;
+    __shared__ float partials[8][n_pairs * 2][33];
+    __shared__ float top_v[PredCount][df_top_k];
+    __shared__ int32_t top_i[PredCount][df_top_k];
+    __shared__ float min_v[PredCount];
+    __shared__ int32_t min_pos[PredCount];
+
+    for (int idx = threadIdx.x; idx < PredCount * df_top_k; idx += 256) {
+        const int p = idx / df_top_k;
+        const int c = idx % df_top_k;
+        top_v[p][c] = -INFINITY;
+        top_i[p][c] = -1;
+    }
+    if (threadIdx.x < PredCount) {
+        min_v[threadIdx.x] = -INFINITY;
+        min_pos[threadIdx.x] = 0;
+    }
+    df_lds_sync();
+
+    for (int mp = int(blockIdx.x); mp < m_pairs; mp += df_head_blocks) {
+        const int m0 = mp * 2;
+        const int m1 = m0 + 1;
+        const bool has_m1 = (m1 < m_tiles);
+        const int my_m = (half_wave == 0 || !has_m1) ? m0 : m1;
+        float acc0[n_pairs]{};
+        float acc1[n_pairs]{};
+
+        if constexpr (ShadowBits == 2) {
+            const DfQ2HeadTile16 * __restrict__ tiles =
+                static_cast<const DfQ2HeadTile16 *>(head_shadow) + size_t(my_m) * blocks;
+            const uint32_t v_off = uint32_t(a_lane) * 8u;
+            const uint32_t s_off = 128u + uint32_t(a_lane) * 2u;
+            uint2 wA;
+            __half wsA;
+            df_load_q2_head_tile16<true>(tiles + ks, v_off, s_off, wA, wsA);
+
+            for (int kb = ks; kb < blocks; kb += 8) {
+                uint2 wB{};
+                __half wsB{};
+                if (kb + 8 < blocks) {
+                    df_load_q2_head_tile16<true>(tiles + kb + 8, v_off, s_off, wB, wsB);
+                }
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+                // Load activation ONCE and reuse across both m0 and m1!
+                uint4 x_mine{0u, 0u, 0u, 0u};
+                float xs_mine = 0.0f;
+                int32_t xsum3_mine = 0;
+                if (a_lane < PredCount) {
+                    const DfQ8Act * __restrict__ xp = pred_q8 + size_t(a_lane) * blocks + kb;
+                    x_mine = *reinterpret_cast<const uint4 *>(&xp->q[half_wave * 4]);
+                    xs_mine = xp->scale;
+                    xsum3_mine = (int32_t(xp->sum_lo) + int32_t(xp->sum_hi)) * 3;
+                }
+                DfI8Frag a_lo, a_hi;
+                df_swap_halfwave_i8(x_mine, half_wave, a_lo, a_hi);
+
+                // Zero-duplicate cross-halfwave weight exchange (3 shuffles!)
+                const uint2 w_oth{__shfl_xor(wA.x, 16, 32), __shfl_xor(wA.y, 16, 32)};
+                const float sw_m = __half2float(wsA);
+                const float sw_o = __shfl_xor(sw_m, 16, 32);
+
+                {
+                    const uint2 w0 = half_wave ? w_oth : wA;
+                    const float sw0 = half_wave ? sw_o : sw_m;
+                    DfI32Acc iacc{};
+                    {
+                        const uint4 bu_lo{
+                            w0.x & 0x03030303u, (w0.x >> 2) & 0x03030303u,
+                            (w0.x >> 4) & 0x03030303u, (w0.x >> 6) & 0x03030303u
+                        };
+                        DfI8Frag b_lo;
+                        __builtin_memcpy(&b_lo, &bu_lo, 16);
+                        iacc = df_wmma_i8(a_lo, b_lo, iacc);
+                    }
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
+                    {
+                        const uint4 bu_hi{
+                            w0.y & 0x03030303u, (w0.y >> 2) & 0x03030303u,
+                            (w0.y >> 4) & 0x03030303u, (w0.y >> 6) & 0x03030303u
+                        };
+                        DfI8Frag b_hi;
+                        __builtin_memcpy(&b_hi, &bu_hi, 16);
+                        iacc = df_wmma_i8(a_hi, b_hi, iacc);
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < n_pairs; ++i) {
+                        const int tok_lane = 2 * i + half_wave;
+                        const float sa = __shfl(xs_mine, tok_lane, 32);
+                        const int32_t s3 = __shfl(xsum3_mine, tok_lane, 32);
+                        acc0[i] = fmaf(float((iacc[i] << 1) - s3) * sw0, sa, acc0[i]);
+                    }
+                }
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+                if (has_m1) {
+                    const uint2 w1 = half_wave ? wA : w_oth;
+                    const float sw1 = half_wave ? sw_m : sw_o;
+                    DfI32Acc iacc{};
+                    {
+                        const uint4 bu_lo{
+                            w1.x & 0x03030303u, (w1.x >> 2) & 0x03030303u,
+                            (w1.x >> 4) & 0x03030303u, (w1.x >> 6) & 0x03030303u
+                        };
+                        DfI8Frag b_lo;
+                        __builtin_memcpy(&b_lo, &bu_lo, 16);
+                        iacc = df_wmma_i8(a_lo, b_lo, iacc);
+                    }
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
+                    {
+                        const uint4 bu_hi{
+                            w1.y & 0x03030303u, (w1.y >> 2) & 0x03030303u,
+                            (w1.y >> 4) & 0x03030303u, (w1.y >> 6) & 0x03030303u
+                        };
+                        DfI8Frag b_hi;
+                        __builtin_memcpy(&b_hi, &bu_hi, 16);
+                        iacc = df_wmma_i8(a_hi, b_hi, iacc);
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < n_pairs; ++i) {
+                        const int tok_lane = 2 * i + half_wave;
+                        const float sa = __shfl(xs_mine, tok_lane, 32);
+                        const int32_t s3 = __shfl(xsum3_mine, tok_lane, 32);
+                        acc1[i] = fmaf(float((iacc[i] << 1) - s3) * sw1, sa, acc1[i]);
+                    }
+                }
+                wA = wB; wsA = wsB;
+            }
+        } else {
+            const DfQ4HeadTile16 * __restrict__ tiles =
+                static_cast<const DfQ4HeadTile16 *>(head_shadow) + size_t(my_m) * blocks;
+            const uint32_t v_off = uint32_t(a_lane) * 16u;
+            const uint32_t s_off = 256u + uint32_t(a_lane) * 2u;
+            uint4 wA;
+            __half wsA;
+            df_load_q4_head_tile16<true>(tiles + ks, v_off, s_off, wA, wsA);
+
+            for (int kb = ks; kb < blocks; kb += 8) {
+                uint4 wB{};
+                __half wsB{};
+                if (kb + 8 < blocks) {
+                    df_load_q4_head_tile16<true>(tiles + kb + 8, v_off, s_off, wB, wsB);
+                }
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+                uint4 x_mine{0u, 0u, 0u, 0u};
+                float xs_mine = 0.0f;
+                int32_t xsum8_mine = 0;
+                if (a_lane < PredCount) {
+                    const DfQ8Act * __restrict__ xp = pred_q8 + size_t(a_lane) * blocks + kb;
+                    x_mine = *reinterpret_cast<const uint4 *>(&xp->q[half_wave * 4]);
+                    xs_mine = xp->scale;
+                    xsum8_mine = (int32_t(xp->sum_lo) + int32_t(xp->sum_hi)) << 3;
+                }
+                DfI8Frag a_lo, a_hi;
+                df_swap_halfwave_i8(x_mine, half_wave, a_lo, a_hi);
+
+                const uint4 w_oth{
+                    __shfl_xor(wA.x, 16, 32), __shfl_xor(wA.y, 16, 32),
+                    __shfl_xor(wA.z, 16, 32), __shfl_xor(wA.w, 16, 32)
+                };
+                const float sw_m = __half2float(wsA);
+                const float sw_o = __shfl_xor(sw_m, 16, 32);
+                const uint4 w0 = half_wave ? w_oth : wA;
+                const float sw0 = half_wave ? sw_o : sw_m;
+                const uint4 w1 = half_wave ? wA : w_oth;
+                const float sw1 = half_wave ? sw_m : sw_o;
+
+                {
+                    DfI32Acc iacc{};
+                    {
+                        const uint4 bu_lo{
+                            w0.x & 0x0f0f0f0fu, w0.y & 0x0f0f0f0fu,
+                            w0.z & 0x0f0f0f0fu, w0.w & 0x0f0f0f0fu
+                        };
+                        DfI8Frag b_lo;
+                        __builtin_memcpy(&b_lo, &bu_lo, 16);
+                        iacc = df_wmma_i8(a_lo, b_lo, iacc);
+                    }
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
+                    {
+                        const uint4 bu_hi{
+                            (w0.x >> 4) & 0x0f0f0f0fu, (w0.y >> 4) & 0x0f0f0f0fu,
+                            (w0.z >> 4) & 0x0f0f0f0fu, (w0.w >> 4) & 0x0f0f0f0fu
+                        };
+                        DfI8Frag b_hi;
+                        __builtin_memcpy(&b_hi, &bu_hi, 16);
+                        iacc = df_wmma_i8(a_hi, b_hi, iacc);
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < n_pairs; ++i) {
+                        const int tok_lane = 2 * i + half_wave;
+                        const float sa = __shfl(xs_mine, tok_lane, 32);
+                        const int32_t s8 = __shfl(xsum8_mine, tok_lane, 32);
+                        acc0[i] = fmaf(float(iacc[i] - s8) * sw0, sa, acc0[i]);
+                    }
+                }
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+                if (has_m1) {
+                    DfI32Acc iacc{};
+                    {
+                        const uint4 bu_lo{
+                            w1.x & 0x0f0f0f0fu, w1.y & 0x0f0f0f0fu,
+                            w1.z & 0x0f0f0f0fu, w1.w & 0x0f0f0f0fu
+                        };
+                        DfI8Frag b_lo;
+                        __builtin_memcpy(&b_lo, &bu_lo, 16);
+                        iacc = df_wmma_i8(a_lo, b_lo, iacc);
+                    }
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_amdgcn_sched_barrier(0);
+#endif
+                    {
+                        const uint4 bu_hi{
+                            (w1.x >> 4) & 0x0f0f0f0fu, (w1.y >> 4) & 0x0f0f0f0fu,
+                            (w1.z >> 4) & 0x0f0f0f0fu, (w1.w >> 4) & 0x0f0f0f0fu
+                        };
+                        DfI8Frag b_hi;
+                        __builtin_memcpy(&b_hi, &bu_hi, 16);
+                        iacc = df_wmma_i8(a_hi, b_hi, iacc);
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < n_pairs; ++i) {
+                        const int tok_lane = 2 * i + half_wave;
+                        const float sa = __shfl(xs_mine, tok_lane, 32);
+                        const int32_t s8 = __shfl(xsum8_mine, tok_lane, 32);
+                        acc1[i] = fmaf(float(iacc[i] - s8) * sw1, sa, acc1[i]);
+                    }
+                }
+                wA = wB; wsA = wsB;
+            }
+        }
+
+        #pragma unroll
+        for (int i = 0; i < n_pairs; ++i) {
+            partials[ks][2 * i + half_wave][a_lane] = acc0[i];
+            partials[ks][2 * i + half_wave][16 + a_lane] = acc1[i];
+        }
+        df_lds_sync();
+
+        {
+            const int row = (mp << 5) + lane;
+            const bool valid_row = (row < valid_vocab);
+            for (int p = wave_id; p < PredCount; p += 8) {
+                float val = -INFINITY;
+                if (valid_row) {
+                    const float s0 = (partials[0][p][lane] + partials[1][p][lane])
+                                   + (partials[2][p][lane] + partials[3][p][lane]);
+                    const float s1 = (partials[4][p][lane] + partials[5][p][lane])
+                                   + (partials[6][p][lane] + partials[7][p][lane]);
+                    val = s0 + s1;
+                }
+                const bool beats = valid_row && (val > min_v[p]);
+                uint32_t mask = static_cast<uint32_t>(__ballot(beats));
+                while (mask) {
+                    const int win_r = __ffs(mask) - 1;
+                    mask &= (mask - 1u);
+                    const float wv = __shfl(val, win_r, 32);
+                    const int wi = (mp << 5) + win_r;
+                    if (lane == 0) {
+                        if (wv > min_v[p]) {
+                            const int mp_i = min_pos[p];
+                            top_v[p][mp_i] = wv;
+                            top_i[p][mp_i] = wi;
+                            float nm = top_v[p][0];
+                            int np = 0;
+                            #pragma unroll
+                            for (int c = 1; c < df_top_k; ++c) {
+                                if (top_v[p][c] < nm) { nm = top_v[p][c]; np = c; }
+                            }
+                            min_v[p] = nm;
+                            min_pos[p] = np;
+                        }
+                    }
+                }
+            }
+        }
+        df_lds_sync();
+    }
+    df_lds_sync();
+
+    for (int idx = threadIdx.x; idx < PredCount * df_top_k; idx += 256) {
+        const int p = idx / df_top_k;
+        const int c = idx % df_top_k;
+        const size_t dst_idx = (size_t(p) * df_head_blocks + blockIdx.x) * df_top_k + c;
+        blk_vals[dst_idx] = top_v[p][c];
+        blk_ids[dst_idx] = top_i[p][c];
+    }
+}
+
+__device__ __forceinline__ void df_load_q8_row32_nt(
+        const Q8Tile16 & tw, int r_row, uint4 & v0, uint4 & v1, __half & sc) {
+    v0 = df_ntload_u4(reinterpret_cast<const uint4 *>(&tw.values[r_row][0]));
+    v1 = df_ntload_u4(reinterpret_cast<const uint4 *>(&tw.values[r_row][4]));
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint16_t raw = __builtin_nontemporal_load(
+        (const uint16_t __attribute__((address_space(1))) *)(reinterpret_cast<const uint16_t *>(&tw.scales[r_row])));
+    __builtin_memcpy(&sc, &raw, 2);
+#else
+    sc = tw.scales[r_row];
+#endif
+}
+
+// Stage-2 merge + exact Q8Tile16 ntload rescore of top-64 Stage-1 shadow candidates -> exact Q8 top-16 logits/IDs!
+// Preserves calibrated UBTree/CandidateSelector probabilities at <0.015 ms overhead.
+__global__ __launch_bounds__(256) void df_lm_head_top16_merge_rerank_kernel(
+        const float * __restrict__ blk_vals, const int32_t * __restrict__ blk_ids,
+        const Q8Tile16 * __restrict__ head_q8, const DfQ8Act * __restrict__ pred_q8,
+        int valid_vocab, float * __restrict__ out_vals, int32_t * __restrict__ out_ids) {
+    const int p = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+    constexpr int blocks = df_width / 32; // 72
+    constexpr int total_n = df_head_blocks * df_top_k;
+    constexpr int per_t = (total_n + 255) / 256;
+    constexpr uint32_t kMaxCand = 64u;
+
+    alignas(16) __shared__ uint4 s_xlo[blocks];
+    alignas(16) __shared__ uint4 s_xhi[blocks];
+    __shared__ float s_xsc[blocks];
+    __shared__ float s_wmax[8];
+    __shared__ float s_wmin[8];
+    __shared__ uint32_t s_wcnt[8];
+    __shared__ float s_bcast_f[2];
+    __shared__ uint32_t s_bcast_u;
+    __shared__ uint32_t s_cnt;
+    __shared__ int32_t s_cand[kMaxCand];
+    __shared__ float s_exact[kMaxCand];
+
+    if (tid < blocks) {
+        const DfQ8Act * __restrict__ xp = pred_q8 + size_t(p) * blocks + tid;
+        s_xlo[tid] = *reinterpret_cast<const uint4 *>(&xp->q[0]);
+        s_xhi[tid] = *reinterpret_cast<const uint4 *>(&xp->q[4]);
+        s_xsc[tid] = xp->scale;
+    }
+
+    const float * __restrict__ vp = blk_vals + size_t(p) * total_n;
+    const int32_t * __restrict__ ip = blk_ids + size_t(p) * total_n;
+    float lv[per_t];
+    int32_t li[per_t];
+    float lmax = -INFINITY;
+    float lmin = INFINITY;
+    #pragma unroll
+    for (int j = 0; j < per_t; ++j) {
+        const int idx = tid + j * 256;
+        if (idx < total_n) {
+            const float v = vp[idx];
+            const int32_t id = ip[idx];
+            if (isfinite(v) && id >= 0 && id < valid_vocab) {
+                lv[j] = v;
+                li[j] = id;
+                if (v > lmax) lmax = v;
+                if (v < lmin) lmin = v;
+            } else {
+                lv[j] = -INFINITY;
+                li[j] = -1;
+            }
+        } else {
+            lv[j] = -INFINITY;
+            li[j] = -1;
+        }
+    }
+
+    lmax = df_wave_max(lmax);
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) lmin = fminf(lmin, __shfl_xor(lmin, d, 32));
+    if (lane == 0) { s_wmax[wave_id] = lmax; s_wmin[wave_id] = lmin; }
+    df_lds_sync();
+    if (wave_id == 0) {
+        float gm = (lane < 8) ? s_wmax[lane] : -INFINITY;
+        float gn = (lane < 8) ? s_wmin[lane] : INFINITY;
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) {
+            gm = fmaxf(gm, __shfl_xor(gm, d, 32));
+            gn = fminf(gn, __shfl_xor(gn, d, 32));
+        }
+        if (lane == 0) {
+            s_bcast_f[0] = gn;
+            s_bcast_f[1] = gm;
+            s_cnt = 0u;
+        }
+    }
+    df_lds_sync();
+
+    float lo = s_bcast_f[0];
+    float hi = s_bcast_f[1];
+    if (isfinite(lo) && isfinite(hi) && hi > lo) {
+        #pragma unroll
+        for (int iter = 0; iter < 8; ++iter) {
+            const float mid = 0.5f * (lo + hi);
+            uint32_t c = 0u;
+            #pragma unroll
+            for (int j = 0; j < per_t; ++j) {
+                if (li[j] >= 0 && lv[j] >= mid) ++c;
+            }
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) c += __shfl_xor(c, d, 32);
+            if (lane == 0) s_wcnt[wave_id] = c;
+            df_lds_sync();
+            if (wave_id == 0) {
+                uint32_t tot = (lane < 8) ? s_wcnt[lane] : 0u;
+                #pragma unroll
+                for (int d = 4; d > 0; d >>= 1) tot += __shfl_xor(tot, d, 32);
+                if (lane == 0) s_bcast_u = tot;
+            }
+            df_lds_sync();
+            if (s_bcast_u > kMaxCand) lo = mid;
+            else hi = mid;
+        }
+    }
+
+    // Pass 1: collect all >= hi (guaranteed <= kMaxCand)
+    #pragma unroll
+    for (int j = 0; j < per_t; ++j) {
+        if (li[j] >= 0 && lv[j] >= hi) {
+            const uint32_t pos = atomicAdd(&s_cnt, 1u);
+            if (pos < kMaxCand) s_cand[pos] = li[j];
+        }
+    }
+    df_lds_sync();
+    // Pass 2: top up from [lo, hi) up to kMaxCand so we always have >= 16 candidates
+    if (s_cnt < kMaxCand) {
+        #pragma unroll
+        for (int j = 0; j < per_t; ++j) {
+            if (li[j] >= 0 && lv[j] >= lo && lv[j] < hi) {
+                const uint32_t pos = atomicAdd(&s_cnt, 1u);
+                if (pos < kMaxCand) s_cand[pos] = li[j];
+            }
+        }
+    }
+    df_lds_sync();
+
+    const int n_cand = int(s_cnt < kMaxCand ? s_cnt : kMaxCand);
+    // Exact Q8Tile16 ntload rescore of all n_cand candidates across 8 waves!
+    auto dot32 = [](uint4 v0, uint4 v1, __half ws, uint4 xlo, uint4 xhi, float xsc) -> float {
+        const float sc = __half2float(ws) * xsc;
+        int32_t a0 = df_sdot4(v0.x, xlo.x, 0);
+        a0 = df_sdot4(v0.y, xlo.y, a0);
+        a0 = df_sdot4(v0.z, xlo.z, a0);
+        a0 = df_sdot4(v0.w, xlo.w, a0);
+        int32_t a1 = df_sdot4(v1.x, xhi.x, 0);
+        a1 = df_sdot4(v1.y, xhi.y, a1);
+        a1 = df_sdot4(v1.z, xhi.z, a1);
+        a1 = df_sdot4(v1.w, xhi.w, a1);
+        return float(a0 + a1) * sc;
+    };
+    for (int c = wave_id; c < n_cand; c += 8) {
+        const int row = s_cand[c];
+        const int m_tile = row >> 4;
+        const int r_row = row & 15;
+        const Q8Tile16 * __restrict__ tw_base = head_q8 + size_t(m_tile) * blocks;
+        uint4 v0a, v1a, v0b, v1b, v0c{}, v1c{};
+        __half sa, sb, sc_h{};
+        df_load_q8_row32_nt(tw_base[lane], r_row, v0a, v1a, sa);
+        df_load_q8_row32_nt(tw_base[lane + 32], r_row, v0b, v1b, sb);
+        if (lane < 8) {
+            df_load_q8_row32_nt(tw_base[lane + 64], r_row, v0c, v1c, sc_h);
+        }
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_sched_barrier(0);
+#endif
+        float sum = dot32(v0a, v1a, sa, s_xlo[lane], s_xhi[lane], s_xsc[lane])
+                  + dot32(v0b, v1b, sb, s_xlo[lane + 32], s_xhi[lane + 32], s_xsc[lane + 32]);
+        if (lane < 8) {
+            sum += dot32(v0c, v1c, sc_h, s_xlo[lane + 64], s_xhi[lane + 64], s_xsc[lane + 64]);
+        }
+        sum = df_wave_sum(sum);
+        if (lane == 0) s_exact[c] = sum;
+    }
+    df_lds_sync();
+
+    // Wave 0 extracts exact top-16 sorted (2 candidates per lane -> 0 barriers!)
+    if (wave_id == 0) {
+        float ev0 = (lane < n_cand) ? s_exact[lane] : -INFINITY;
+        int32_t ei0 = (lane < n_cand) ? s_cand[lane] : 0x7fffffff;
+        float ev1 = (lane + 32 < n_cand) ? s_exact[lane + 32] : -INFINITY;
+        int32_t ei1 = (lane + 32 < n_cand) ? s_cand[lane + 32] : 0x7fffffff;
+        for (int k = 0; k < df_top_k; ++k) {
+            float bv = ev0;
+            int32_t bi = ei0;
+            if (ev1 > bv || (ev1 == bv && ei1 < bi)) { bv = ev1; bi = ei1; }
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                const float ov = __shfl_xor(bv, d, 32);
+                const int32_t oi = __shfl_xor(bi, d, 32);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) {
+                out_vals[p * df_top_k + k] = bv;
+                out_ids[p * df_top_k + k] = (bi == 0x7fffffff) ? 0 : bi;
+            }
+            if (ei0 == bi) { ev0 = -INFINITY; ei0 = 0x7fffffff; }
+            if (ei1 == bi) { ev1 = -INFINITY; ei1 = 0x7fffffff; }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 6. On-GPU CandidateSelector (BF16 or Q8Row256, greedy + top_p-aligned stochastic!)
 // ---------------------------------------------------------------------------
@@ -3190,6 +3810,8 @@ __global__ __launch_bounds__(256) void df_ubtree_builder_kernel(
     __shared__ int32_t  s_pool_tok[128];
     __shared__ int8_t   s_pool_par[128];
     __shared__ int8_t   s_pool_dep[128];
+    __shared__ float    s_wbest_p[4];
+    __shared__ int32_t  s_wbest_i[4];
     __shared__ int32_t  s_pool_n;
     __shared__ int32_t  s_n_nodes;
     __shared__ int32_t  s_cur_idx;
@@ -3277,78 +3899,104 @@ __global__ __launch_bounds__(256) void df_ubtree_builder_kernel(
             }
             df_lds_sync();
 
-            if (tid == 0) {
+            if (tid < df_top_k) {
+                const float sc_raw = s_scores[tid];
                 if (step_i == 0) {
-                    float m1 = s_scores[0];
-                    for (int c = 1; c < df_top_k; ++c) m1 = fmaxf(m1, s_scores[c]);
-                    float sum1 = 0.0f;
-                    for (int c = 0; c < df_top_k; ++c) sum1 += expf(s_scores[c] - m1);
-                    s_root_top1 = (sum1 > 0.0f) ? (1.0f / sum1) : (1.0f / float(df_top_k));
+                    float m1 = sc_raw;
+                    #pragma unroll
+                    for (int d = 8; d > 0; d >>= 1) m1 = fmaxf(m1, __shfl_xor(m1, d, 16));
+                    float sum1 = expf(sc_raw - m1);
+                    #pragma unroll
+                    for (int d = 8; d > 0; d >>= 1) sum1 += __shfl_xor(sum1, d, 16);
+                    if (tid == 0) {
+                        s_root_top1 = (sum1 > 0.0f) ? (1.0f / sum1) : (1.0f / float(df_top_k));
+                    }
                 }
-                float ms = s_scores[0] * inv_cal;
-                for (int c = 1; c < df_top_k; ++c) ms = fmaxf(ms, s_scores[c] * inv_cal);
-                float se = 0.0f;
-                for (int c = 0; c < df_top_k; ++c) {
-                    const float e = expf(s_scores[c] * inv_cal - ms);
-                    s_probs[c] = e;
-                    se += e;
-                }
+                const float sc_cal = sc_raw * inv_cal;
+                float ms = sc_cal;
+                #pragma unroll
+                for (int d = 8; d > 0; d >>= 1) ms = fmaxf(ms, __shfl_xor(ms, d, 16));
+                const float e = expf(sc_cal - ms);
+                float se = e;
+                #pragma unroll
+                for (int d = 8; d > 0; d >>= 1) se += __shfl_xor(se, d, 16);
                 const float inv_se = (se > 0.0f) ? (1.0f / se) : (1.0f / float(df_top_k));
-                for (int c = 0; c < df_top_k; ++c) s_probs[c] *= inv_se;
+                float p_mine = e * inv_se;
+                const int32_t cid_mine = s_cids[tid];
 
-                // Push top-eff_branch children into candidate pool
-                uint32_t used = 0u;
+                // Deduplicate identical candidate IDs within the 16 candidates (keep highest probability / lowest idx).
+                // cur_idx is newly expanded so no existing s_node has parent == cur_idx.
+                bool is_dup = false;
+                #pragma unroll
+                for (int k = 0; k < df_top_k; ++k) {
+                    const int32_t ok = __shfl(cid_mine, k, 16);
+                    const float op = __shfl(p_mine, k, 16);
+                    if (k != tid && ok == cid_mine && (op > p_mine || (op == p_mine && k < tid))) {
+                        is_dup = true;
+                    }
+                }
+                if (is_dup) p_mine = -1.0f;
+
+                // Parallel top-eff_branch extraction via 16-lane warp reduce (0 serial loops!)
                 const float pr_par = s_cur_prob;
                 for (int b = 0; b < eff_branch; ++b) {
-                    int bc = -1;
-                    float bp = -1.0f;
-                    for (int c = 0; c < df_top_k; ++c) {
-                        if (((used >> c) & 1u) == 0u && s_probs[c] > bp) {
-                            bp = s_probs[c];
-                            bc = c;
+                    float bv = p_mine;
+                    int bc = tid;
+                    #pragma unroll
+                    for (int d = 8; d > 0; d >>= 1) {
+                        const float ov = __shfl_xor(bv, d, 16);
+                        const int oc = __shfl_xor(bc, d, 16);
+                        if (ov > bv || (ov == bv && oc < bc)) { bv = ov; bc = oc; }
+                    }
+                    if (bv < 1e-4f) break;
+                    if (tid == 0) {
+                        const int pn = s_pool_n;
+                        if (pn < 128) {
+                            s_pool_p[pn] = pr_par * bv;
+                            s_pool_tok[pn] = s_cids[bc];
+                            s_pool_par[pn] = static_cast<int8_t>(cur_idx);
+                            s_pool_dep[pn] = static_cast<int8_t>(pos + 1);
+                            s_pool_n = pn + 1;
                         }
                     }
-                    if (bc < 0 || bp < 1e-4f) break;
-                    used |= (1u << bc);
-                    const int pn = s_pool_n;
-                    if (pn < 128) {
-                        s_pool_p[pn] = pr_par * bp;
-                        s_pool_tok[pn] = s_cids[bc];
-                        s_pool_par[pn] = static_cast<int8_t>(cur_idx);
-                        s_pool_dep[pn] = static_cast<int8_t>(pos + 1);
-                        s_pool_n = pn + 1;
-                    }
+                    if (tid == bc) p_mine = -1.0f;
                 }
             }
             df_lds_sync();
         }
 
+        // Parallel argmax over s_pool[0..pn-1] across 128 threads (4 waves) -> 0 serial O(128*16) scans!
+        const int pn = s_pool_n;
+        if (tid < 128) {
+            float bp = (tid < pn) ? s_pool_p[tid] : -1.0f;
+            int bi = (tid < pn) ? tid : 128;
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                const float ov = __shfl_xor(bp, d, 32);
+                const int oi = __shfl_xor(bi, d, 32);
+                if (ov > bp || (ov == bp && oi < bi)) { bp = ov; bi = oi; }
+            }
+            if ((tid & 31) == 0) {
+                const int w = tid >> 5;
+                s_wbest_p[w] = bp;
+                s_wbest_i[w] = bi;
+            }
+        }
+        df_lds_sync();
+
         if (tid == 0) {
-            // Pick highest-p_reach unused non-duplicate candidate from s_pool
             int picked = -1;
             float best_p = -1.0f;
-            const int pn = s_pool_n;
-            const int nn = s_n_nodes;
-            for (int i = 0; i < pn; ++i) {
-                const float pi = s_pool_p[i];
-                if (pi > best_p) {
-                    const int par = int(s_pool_par[i]);
-                    const int tok = s_pool_tok[i];
-                    bool dup = false;
-                    for (int k = 1; k < nn; ++k) {
-                        if (int(s_node_par[k]) == par && s_node_tok[k] == tok) {
-                            dup = true;
-                            break;
-                        }
-                    }
-                    if (dup) {
-                        s_pool_p[i] = -1.0f;
-                    } else {
-                        best_p = pi;
-                        picked = i;
-                    }
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const float wp = s_wbest_p[w];
+                const int wi = s_wbest_i[w];
+                if (wi < pn && (wp > best_p || (wp == best_p && wi < picked))) {
+                    best_p = wp;
+                    picked = wi;
                 }
             }
+            const int nn = s_n_nodes;
             if (picked >= 0 && nn < budget) {
                 const int par = int(s_pool_par[picked]);
                 const int dep = int(s_pool_dep[picked]);
@@ -3414,15 +4062,53 @@ __global__ __launch_bounds__(256) void df_apply_penalties_kernel(
         }
         lrow[tok] = v;
     };
+    const bool is_tree = (pbuf->is_tree != 0);
+    const uint32_t anc_mask = is_tree ? (uint32_t(pbuf->tree_masks[row]) & ~1u) : 0u;
     for (int i = tid; i < pen_len; i += 256) {
         const int id = pbuf->pen_ids[i];
         int cnt = pbuf->pen_counts[i];
-        for (int j = 0; j < row; ++j) {
-            if (pbuf->draft_tokens[j] == id) ++cnt;
+        if (is_tree) {
+            uint32_t m = anc_mask;
+            while (m) {
+                const int j = __ffs(m) - 1;
+                m &= (m - 1u);
+                if (pbuf->draft_tokens[j] == id) ++cnt;
+            }
+        } else {
+            for (int j = 0; j < row; ++j) {
+                if (pbuf->draft_tokens[j] == id) ++cnt;
+            }
         }
         apply_one(id, cnt);
     }
-    if (tid < row) {
+    if (is_tree) {
+        if (tid >= 1 && tid < 16 && ((anc_mask >> tid) & 1u)) {
+            const int id = pbuf->draft_tokens[tid];
+            bool seen_before = false;
+            uint32_t prev_m = anc_mask & ((1u << tid) - 1u);
+            while (prev_m) {
+                const int j = __ffs(prev_m) - 1;
+                prev_m &= (prev_m - 1u);
+                if (pbuf->draft_tokens[j] == id) { seen_before = true; break; }
+            }
+            if (!seen_before) {
+                bool in_base = false;
+                for (int i = 0; i < pen_len; ++i) {
+                    if (pbuf->pen_ids[i] == id) { in_base = true; break; }
+                }
+                if (!in_base) {
+                    int cnt = 1;
+                    uint32_t next_m = anc_mask & ~((1u << (tid + 1)) - 1u);
+                    while (next_m) {
+                        const int j = __ffs(next_m) - 1;
+                        next_m &= (next_m - 1u);
+                        if (pbuf->draft_tokens[j] == id) ++cnt;
+                    }
+                    apply_one(id, cnt);
+                }
+            }
+        }
+    } else if (tid < row) {
         const int id = pbuf->draft_tokens[tid];
         bool seen_before = false;
         for (int j = 0; j < tid; ++j) {
@@ -4068,7 +4754,17 @@ struct inkling_dflash2_session {
         hp.add(w.selector_hidden_proj, sc->q8_in, sc->h_proj, df_width, df_sel_rank);
         if (const int e = launch_proj<PredCount>(hp, PredCount); e != hipSuccess) return e;
 
-        if (w.target_head_q4) {
+        const bool use_shadow_q2 = (w.target_head_q4 != nullptr) && (w.target_head_bits == 2);
+        const bool use_shadow_q4 = (w.target_head_q4 != nullptr) && (w.target_head_bits == 4);
+        if (use_shadow_q2) {
+            df_lm_head_top16_stage1_shadow_wmma_kernel<PredCount, 2><<<df_head_blocks, 256, 0, stream>>>(
+                w.target_head_q4, sc->q8_in, w.valid_vocab_size,
+                sc->blk_top_v, sc->blk_top_i);
+        } else if (use_shadow_q4) {
+            df_lm_head_top16_stage1_shadow_wmma_kernel<PredCount, 4><<<df_head_blocks, 256, 0, stream>>>(
+                w.target_head_q4, sc->q8_in, w.valid_vocab_size,
+                sc->blk_top_v, sc->blk_top_i);
+        } else if (w.target_head_q4 && w.target_head_bits != 8) {
             df_lm_head_top16_stage1_q4_kernel<PredCount><<<df_head_blocks, 256, 0, stream>>>(
                 static_cast<const DfQ4Tile16 *>(w.target_head_q4), sc->q8_in, w.valid_vocab_size,
                 sc->blk_top_v, sc->blk_top_i);
@@ -4083,8 +4779,14 @@ struct inkling_dflash2_session {
         }
         if (const auto e = hipGetLastError(); e != hipSuccess) return e;
 
-        df_lm_head_top16_merge_kernel<<<PredCount, 256, 0, stream>>>(
-            sc->blk_top_v, sc->blk_top_i, sc->top_v, sc->top_i);
+        if (use_shadow_q2 || use_shadow_q4) {
+            df_lm_head_top16_merge_rerank_kernel<<<PredCount, 256, 0, stream>>>(
+                sc->blk_top_v, sc->blk_top_i, static_cast<const Q8Tile16 *>(w.target_head),
+                sc->q8_in, w.valid_vocab_size, sc->top_v, sc->top_i);
+        } else {
+            df_lm_head_top16_merge_kernel<<<PredCount, 256, 0, stream>>>(
+                sc->blk_top_v, sc->blk_top_i, sc->top_v, sc->top_i);
+        }
         if (const auto e = hipGetLastError(); e != hipSuccess) return e;
 
         mark(6); // selector / ubtree builder
@@ -4341,11 +5043,11 @@ struct inkling_dflash2_session {
         return hipSuccess;
     }
 
-    int prep_verify_sample(float * d_logits8, int count, int vocab_size, float temperature,
-                           const int32_t * draft_tokens_host,
-                           const int32_t * pen_ids_host, const int32_t * pen_counts_host, int pen_len,
-                           float repeat_penalty, float presence_penalty, float frequency_penalty,
-                           const inkling_dflash2_sample_out ** out_ptr) {
+    int prep_verify_sample_impl(float * d_logits8, int count, int vocab_size, float temperature,
+                                const int32_t * draft_tokens_host, const uint16_t * tree_masks_host,
+                                const int32_t * pen_ids_host, const int32_t * pen_counts_host, int pen_len,
+                                float repeat_penalty, float presence_penalty, float frequency_penalty,
+                                const inkling_dflash2_sample_out ** out_ptr) {
         if (!d_logits8 || !out_ptr || count < 1 || count > df_max_verify || vocab_size < 1) {
             return hipErrorInvalidValue;
         }
@@ -4358,7 +5060,9 @@ struct inkling_dflash2_session {
             }
             for (int i = 0; i < count; ++i) {
                 h_pen->draft_tokens[i] = draft_tokens_host ? draft_tokens_host[i] : -1;
+                h_pen->tree_masks[i] = tree_masks_host ? tree_masks_host[i] : 0u;
             }
+            h_pen->is_tree = (tree_masks_host != nullptr) ? 1 : 0;
             if (const auto e = hipMemcpyAsync(&sc->dev_pen, h_pen, sizeof(DfPenaltyBuf),
                     hipMemcpyHostToDevice, stream); e != hipSuccess) return e;
             df_apply_penalties_kernel<<<count, 256, 0, stream>>>(
@@ -4377,6 +5081,26 @@ struct inkling_dflash2_session {
         if (const auto e = hipStreamSynchronize(stream); e != hipSuccess) return e;
         *out_ptr = h_sample;
         return hipSuccess;
+    }
+
+    int prep_verify_sample(float * d_logits8, int count, int vocab_size, float temperature,
+                           const int32_t * draft_tokens_host,
+                           const int32_t * pen_ids_host, const int32_t * pen_counts_host, int pen_len,
+                           float repeat_penalty, float presence_penalty, float frequency_penalty,
+                           const inkling_dflash2_sample_out ** out_ptr) {
+        return prep_verify_sample_impl(
+            d_logits8, count, vocab_size, temperature, draft_tokens_host, nullptr,
+            pen_ids_host, pen_counts_host, pen_len, repeat_penalty, presence_penalty, frequency_penalty, out_ptr);
+    }
+
+    int prep_verify_sample_tree(float * d_logits8, int count, int vocab_size, float temperature,
+                                const int32_t * tree_tokens_host, const uint16_t * tree_masks_host,
+                                const int32_t * pen_ids_host, const int32_t * pen_counts_host, int pen_len,
+                                float repeat_penalty, float presence_penalty, float frequency_penalty,
+                                const inkling_dflash2_sample_out ** out_ptr) {
+        return prep_verify_sample_impl(
+            d_logits8, count, vocab_size, temperature, tree_tokens_host, tree_masks_host,
+            pen_ids_host, pen_counts_host, pen_len, repeat_penalty, presence_penalty, frequency_penalty, out_ptr);
     }
 };
 
@@ -4574,6 +5298,18 @@ int inkling_dflash2_prep_verify_sample(
     if (!session) return hipErrorInvalidValue;
     return session->prep_verify_sample(
         d_logits8, count, vocab_size, temperature, draft_tokens_host,
+        pen_ids_host, pen_counts_host, pen_len, repeat_penalty, presence_penalty, frequency_penalty, out_ptr);
+}
+
+int inkling_dflash2_prep_verify_sample_tree(
+        inkling_dflash2_session * session, float * d_logits8, int count, int vocab_size,
+        float temperature, const int32_t * tree_tokens_host, const uint16_t * tree_masks_host,
+        const int32_t * pen_ids_host, const int32_t * pen_counts_host, int pen_len,
+        float repeat_penalty, float presence_penalty, float frequency_penalty,
+        const inkling_dflash2_sample_out ** out_ptr) {
+    if (!session) return hipErrorInvalidValue;
+    return session->prep_verify_sample_tree(
+        d_logits8, count, vocab_size, temperature, tree_tokens_host, tree_masks_host,
         pen_ids_host, pen_counts_host, pen_len, repeat_penalty, presence_penalty, frequency_penalty, out_ptr);
 }
 

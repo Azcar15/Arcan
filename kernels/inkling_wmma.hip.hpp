@@ -272,6 +272,39 @@ __device__ __forceinline__ void inkling_quantize_wave_q8(float v, InklingQ8Act &
     if (lane == 0) dst.scale = sc;
 }
 
+__device__ __forceinline__ void inkling_quantize_wave_q8_split(float v, uint32_t * dst_q, float & dst_sc, int lane) {
+    float amax = fabsf(v);
+#if defined(__HIP_DEVICE_COMPILE__)
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(amax), 0xb1, 0xf, 0xf, true)));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(amax), 0x4e, 0xf, 0xf, true)));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(amax), 0x114, 0xf, 0xf, true)));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(amax), 0x118, 0xf, 0xf, true)));
+    const int ia = __float_as_int(amax);
+    amax = fmaxf(__int_as_float(__builtin_amdgcn_readlane(ia, 15)),
+                 __int_as_float(__builtin_amdgcn_readlane(ia, 31)));
+#else
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) amax = fmaxf(amax, __shfl_xor(amax, d, 32));
+#endif
+    const float sc = amax * (1.0f / 127.0f);
+    const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    int qv = __float2int_rn(v * inv);
+    qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
+    const uint32_t b0 = uint32_t(uint8_t(int8_t(qv)));
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t b1 = uint32_t(__builtin_amdgcn_mov_dpp(int(b0), 0xb1, 0xf, 0xf, true));
+    const uint32_t b2 = uint32_t(__builtin_amdgcn_mov_dpp(int(b0), 0x4e, 0xf, 0xf, true));
+    const uint32_t b3 = uint32_t(__builtin_amdgcn_mov_dpp(int(b0), 0x1b, 0xf, 0xf, true));
+#else
+    const uint32_t b1 = __shfl_down(b0, 1, 32);
+    const uint32_t b2 = __shfl_down(b0, 2, 32);
+    const uint32_t b3 = __shfl_down(b0, 3, 32);
+#endif
+    const uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    if ((lane & 3) == 0) dst_q[lane >> 2] = packed;
+    if (lane == 0) dst_sc = sc;
+}
+
 __device__ __forceinline__ bool inkling_last_block_arrive(uint32_t * counter, uint32_t total_blocks) {
 #if defined(__HIP_DEVICE_COMPILE__)
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_waitcnt_vscnt null, 0x0\n\ts_barrier" ::: "memory");
@@ -354,7 +387,10 @@ __device__ __forceinline__ float4 inkling_load_gl2_f4(const float4 * ptr) {
 }
 
 constexpr uint32_t kInklingBarrierPoison = 0x8000u;
-constexpr uint32_t kInklingBarrierSpinCap = (1u << 22);
+// ~500-650ms watchdog cap (10,000x longer than any healthy sub-50us barrier, yet well below
+// Windows' default 2s WDDM TdrDelay so a stalled cooperative barrier fails cleanly with -2
+// instead of triggering a GPU driver reset).
+constexpr uint32_t kInklingBarrierSpinCap = (1u << 20);
 
 template<bool InvCache = true>
 __device__ __forceinline__ bool inkling_grid_barrier(
@@ -398,7 +434,7 @@ __device__ __forceinline__ bool inkling_grid_barrier(
         }
         if constexpr (InvCache) {
             #if defined(__HIP_DEVICE_COMPILE__)
-            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            asm volatile("buffer_gl1_inv" ::: "memory");
             #endif
         }
         s_ok = ok;
@@ -454,7 +490,7 @@ __device__ __forceinline__ bool inkling_prod_cons_barrier(
             }
             if constexpr (InvCache) {
 #if defined(__HIP_DEVICE_COMPILE__)
-                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+                asm volatile("buffer_gl1_inv" ::: "memory");
 #endif
             }
             s_ok = ok;
@@ -481,7 +517,7 @@ __device__ __forceinline__ bool inkling_prod_cons_barrier(
             }
             if constexpr (InvCache) {
 #if defined(__HIP_DEVICE_COMPILE__)
-                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+                asm volatile("buffer_gl1_inv" ::: "memory");
 #endif
             }
             s_ok = ok;

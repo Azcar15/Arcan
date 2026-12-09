@@ -560,6 +560,8 @@ __global__ __launch_bounds__(256, 4) void attend_decode_photon_q8_near_split8(
             alignas(16) float rval[3][32];
             alignas(16) uint2 k_cur[32];
             alignas(16) uint2 v_cur[32];
+            alignas(16) __half k_sc[256];
+            alignas(16) __half v_sc[256];
         } prep;
         struct {
             alignas(16) float s_sum[8][132];
@@ -568,16 +570,28 @@ __global__ __launch_bounds__(256, 4) void attend_decode_photon_q8_near_split8(
         } red1;
     } smem;
 
+    const int hist_end = readfirst_dec_i(is_cur_chunk ? min(c_end, position) : c_end);
+    int seg0_e = c_start;
+    if (c_start < hist_end) {
+        const int row0 = readfirst_dec_i(wrap_q8_row(c_start, slot.capacity));
+        seg0_e = readfirst_dec_i(min(hist_end, min(c_start + 256, c_start + (2048 - (row0 & 2047)))));
+    }
+
     if (wave_id < 3) {
         prepare_q_rel_q8_wave(q, r, q_scale, r_scale, kv_head * 3 + wave_id, position, false, lane,
             true, is_cur_chunk, smem.prep.qh0[wave_id][lane], smem.prep.qh1[wave_id][lane], smem.prep.rval[wave_id][lane],
             smem.prep.q_i8[wave_id][lane], smem.prep.q_sc[wave_id], true);
-    } else if (is_cur_chunk) {
-        if (wave_id == 3) {
-            prepare_k_head_wave_lowreg(k, k_conv, k_dynamic, slot, position, kv_head, lane, undo, smem.prep.k_cur);
-        } else if (wave_id == 4) {
-            prepare_v_head_wave_lowreg(v, v_conv, v_dynamic, slot, position, kv_head, lane, undo, smem.prep.v_cur);
+    } else if (wave_id < 5) {
+        if (is_cur_chunk) {
+            if (wave_id == 3) {
+                prepare_k_head_wave_lowreg(k, k_conv, k_dynamic, slot, position, kv_head, lane, undo, smem.prep.k_cur);
+            } else {
+                prepare_v_head_wave_lowreg(v, v_conv, v_dynamic, slot, position, kv_head, lane, undo, smem.prep.v_cur);
+            }
         }
+    } else if (seg0_e > c_start) {
+        load_chunk_q8_scales(slot, kv_head, c_start, seg0_e - c_start, int(threadIdx.x) - 160, 256 - 160,
+            smem.prep.k_sc, smem.prep.v_sc, true);
     }
     lds_sync();
 
@@ -596,95 +610,45 @@ __global__ __launch_bounds__(256, 4) void attend_decode_photon_q8_near_split8(
     float max_score[3] = {-INFINITY, -INFINITY, -INFINITY};
     float norm[3] = {0.0f, 0.0f, 0.0f};
 
-    constexpr float log2e = 1.4426950408889634f;
-    const float r_val[3] = {
-        (lane < rel_width) ? smem.prep.rval[0][lane] : 0.0f,
-        (lane < rel_width) ? smem.prep.rval[1][lane] : 0.0f,
-        (lane < rel_width) ? smem.prep.rval[2][lane] : 0.0f
-    };
-    const int p_toks = kv_q8_slot_page_tokens(slot.capacity);
-    const size_t sc_off = size_t(p_toks) * kv_width;
-    const int hist_end = readfirst_dec_i(is_cur_chunk ? min(c_end, position) : c_end);
-
-    for (int p = c_start + wave_id; p < hist_end; p += 8) {
-        const int row_i = wrap_q8_row(p, slot.capacity);
-        const int page_idx = uint32_t(row_i) >> 11;
-        const int in_page = row_i & 2047;
-        const char * const kp = slot.k_pages[page_idx];
-        const char * const vp = slot.v_pages[page_idx];
-        const uint32_t k_u = reinterpret_cast<const uint32_t *>(kp)[(size_t(in_page) * kv_heads + kv_head) * 32 + lane];
-        const uint32_t v_u = reinterpret_cast<const uint32_t *>(vp)[(size_t(in_page) * kv_heads + kv_head) * 32 + lane];
-        const float k_sc = __half2float(reinterpret_cast<const __half *>(kp + sc_off)[size_t(kv_head) * p_toks + in_page]);
-        const float v_sc = __half2float(reinterpret_cast<const __half *>(vp + sc_off)[size_t(kv_head) * p_toks + in_page]);
-        const float v0 = float(int8_t(v_u & 0xFFu));
-        const float v1 = float(int8_t((v_u >> 8) & 0xFFu));
-        const float v2 = float(int8_t((v_u >> 16) & 0xFFu));
-        const float v3 = float(int8_t((v_u >> 24) & 0xFFu));
-        const int dist = position - p;
-        const bool in_win = (dist < window);
-        const float b_val = (in_win && lane < rel_width) ? bias[dist * rel_width + lane] : 0.0f;
-        #pragma unroll
-        for (int g = 0; g < 3; ++g) {
-            const float rd = in_win ? wave_sum_dpp32(r_val[g] * b_val) : 0.0f;
-            const float mask_log2 = __half2float(__float2half_rn(rd - sink_val[g])) * log2e;
-            const float dot = wave_sum_dpp32(float(inkling_sudot4(k_u, q_i8[g], 0))) * k_sc;
-            const float sc = fmaf(dot, q_sc_attn[g] * log2e, mask_log2);
-            const float ms = max_score[g];
-            if (sc > ms) {
-                const float ow = (ms == -INFINITY) ? 0.0f : exp2f(ms - sc);
-                norm[g] = fmaf(norm[g], ow, 1.0f);
-                sums[g][0] = fmaf(sums[g][0], ow, v_sc * v0);
-                sums[g][1] = fmaf(sums[g][1], ow, v_sc * v1);
-                sums[g][2] = fmaf(sums[g][2], ow, v_sc * v2);
-                sums[g][3] = fmaf(sums[g][3], ow, v_sc * v3);
-                max_score[g] = sc;
-            } else {
-                const float w = exp2f(sc - ms);
-                const float wv = w * v_sc;
-                norm[g] += w;
-                sums[g][0] = fmaf(wv, v0, sums[g][0]);
-                sums[g][1] = fmaf(wv, v1, sums[g][1]);
-                sums[g][2] = fmaf(wv, v2, sums[g][2]);
-                sums[g][3] = fmaf(wv, v3, sums[g][3]);
-            }
-        }
+    if (seg0_e > c_start) {
+        attend_stripe_3head_q8<false, 8, false, false, false>(q_i8, q_sc_attn, smem.prep.q_i8,
+            smem.prep.k_sc, smem.prep.v_sc, smem.prep.qh0, smem.prep.qh1, smem.prep.rval,
+            bias, sink_val, slot, position, kv_head, lane,
+            c_start, seg0_e, wave_id, smem.prep.k_cur, smem.prep.v_cur, sums, max_score, norm, false);
     }
-    if (is_cur_chunk && wave_id == 0) {
-        const uint2 ku = smem.prep.k_cur[lane];
-        const uint2 vu = smem.prep.v_cur[lane];
-        struct { __half2 a, b; } kh, vh;
-        __builtin_memcpy(&kh, &ku, 8);
-        __builtin_memcpy(&vh, &vu, 8);
-        const float2 kf0 = __half22float2(kh.a), kf1 = __half22float2(kh.b);
-        const float2 vf0 = __half22float2(vh.a), vf1 = __half22float2(vh.b);
-        const float b_val = (lane < rel_width) ? bias[lane] : 0.0f;
+    for (int seg_s = seg0_e; seg_s < hist_end; ) {
+        const int row_s = readfirst_dec_i(wrap_q8_row(seg_s, slot.capacity));
+        const int seg_e = readfirst_dec_i(min(hist_end, min(seg_s + 256, seg_s + (2048 - (row_s & 2047)))));
+        lds_sync();
+        load_chunk_q8_scales(slot, kv_head, seg_s, seg_e - seg_s, int(threadIdx.x), 256,
+            smem.prep.k_sc, smem.prep.v_sc, true);
+        lds_sync();
+        float s_sums[3][4]{};
+        float s_max[3] = {-INFINITY, -INFINITY, -INFINITY};
+        float s_norm[3] = {0.0f, 0.0f, 0.0f};
+        attend_stripe_3head_q8<false, 8, false, false, false>(q_i8, q_sc_attn, smem.prep.q_i8,
+            smem.prep.k_sc, smem.prep.v_sc, smem.prep.qh0, smem.prep.qh1, smem.prep.rval,
+            bias, sink_val, slot, position, kv_head, lane,
+            seg_s, seg_e, wave_id, smem.prep.k_cur, smem.prep.v_cur, s_sums, s_max, s_norm, false);
         #pragma unroll
         for (int g = 0; g < 3; ++g) {
-            const Half2 q0 = smem.prep.qh0[g][lane];
-            const Half2 q1 = smem.prep.qh1[g][lane];
-            const float qk = fmaf(float(q0[0]), kf0.x, fmaf(float(q0[1]), kf0.y,
-                             fmaf(float(q1[0]), kf1.x, float(q1[1]) * kf1.y)));
-            const float dot = wave_sum_dpp32(qk) * scale_attn;
-            const float rd = wave_sum_dpp32(r_val[g] * b_val);
-            const float sc = fmaf(dot, log2e, __half2float(__float2half_rn(rd - sink_val[g])) * log2e);
-            const float ms = max_score[g];
-            if (sc > ms) {
-                const float ow = (ms == -INFINITY) ? 0.0f : exp2f(ms - sc);
-                norm[g] = fmaf(norm[g], ow, 1.0f);
-                sums[g][0] = fmaf(sums[g][0], ow, vf0.x);
-                sums[g][1] = fmaf(sums[g][1], ow, vf0.y);
-                sums[g][2] = fmaf(sums[g][2], ow, vf1.x);
-                sums[g][3] = fmaf(sums[g][3], ow, vf1.y);
-                max_score[g] = sc;
-            } else {
-                const float w = exp2f(sc - ms);
-                norm[g] += w;
-                sums[g][0] = fmaf(w, vf0.x, sums[g][0]);
-                sums[g][1] = fmaf(w, vf0.y, sums[g][1]);
-                sums[g][2] = fmaf(w, vf1.x, sums[g][2]);
-                sums[g][3] = fmaf(w, vf1.y, sums[g][3]);
+            if (s_max[g] > -INFINITY) {
+                const float top = fmaxf(max_score[g], s_max[g]);
+                const float ow = (max_score[g] > -INFINITY) ? exp2f(max_score[g] - top) : 0.0f;
+                const float w = exp2f(s_max[g] - top);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) sums[g][k] = fmaf(sums[g][k], ow, s_sums[g][k] * w);
+                norm[g] = fmaf(norm[g], ow, s_norm[g] * w);
+                max_score[g] = top;
             }
         }
+        seg_s = seg_e;
+    }
+    if (is_cur_chunk) {
+        attend_stripe_3head_q8<true, 8, false, false, false>(q_i8, q_sc_attn, smem.prep.q_i8,
+            smem.prep.k_sc, smem.prep.v_sc, smem.prep.qh0, smem.prep.qh1, smem.prep.rval,
+            bias, sink_val, slot, position, kv_head, lane,
+            position, position + 1, wave_id, smem.prep.k_cur, smem.prep.v_cur, sums, max_score, norm, true);
     }
 
     #pragma unroll

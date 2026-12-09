@@ -842,6 +842,19 @@ class Decoder:
             raise ValueError("context must be between 1 and 1048576")
         if photon_path is None and DEFAULT_PHOTON is not None:
             photon_path = DEFAULT_PHOTON
+        if photon_path is not None:
+            allow_exp = os.environ.get("INKLING_PHOTON_EXPERIMENTAL", "0").strip().lower() in ("1", "true", "yes", "on")
+            if not allow_exp:
+                raise RuntimeError(
+                    "PHOTON KV compression is temporarily disabled (experimental format with very high quality loss). "
+                    "Use exact uncompressed Q4/Q8 KV cache, or set INKLING_PHOTON_EXPERIMENTAL=1 to opt in explicitly."
+                )
+            print(
+                "WARNING: PHOTON KV compression is an experimental format with very high quality loss "
+                "(enabled explicitly via INKLING_PHOTON_EXPERIMENTAL=1).",
+                file=sys.stderr,
+                flush=True,
+            )
         self.photon_path = Path(photon_path) if photon_path is not None else None
         self.photon_keep_exact = parse_photon_keep_exact(photon_keep_exact) if self.photon_path is not None else frozenset()
         self.kv_type, kv_type_id = parse_kv_type(kv_type)
@@ -1031,38 +1044,40 @@ class Decoder:
             env_yield_ms = os.environ.get("INKLING_WDDM_YIELD_MS")
             if env_yield_ms is not None and env_yield_ms.strip() != "":
                 wddm_yield_s = max(0.0, float(env_yield_ms) * 1e-3)
-        adaptive_wddm = (wddm_yield_s is None) and (sys.platform == "win32")
         start = 0
         total = len(tokens)
         result = None
+        # Compute VRAM-aware batch cap ONCE after KV reservation so 64k..256k Q4 KV keeps batch=2048
+        # whenever >= 1200 MiB remains free (C++ 2-event WDDM pacing keeps submissions TDR-safe without sleep()).
+        win_batch_cap = batch
+        if sys.platform == "win32" and self.prefill_matrix:
+            free_b = self.device.free_bytes()
+            if self._wide_cap >= 2048 or free_b >= 1200 * 1024 * 1024:
+                win_batch_cap = min(batch, 2048) if (self.position + total >= 16384) else batch
+            elif self._wide_cap >= 1024 or free_b >= 800 * 1024 * 1024:
+                win_batch_cap = min(batch, 1024)
+            elif self._wide_cap >= 512 or free_b >= 550 * 1024 * 1024:
+                win_batch_cap = min(batch, 512)
+            else:
+                win_batch_cap = min(batch, 256)
         while start < total:
             if sys.platform == "win32":
-                if batch > 256 and (self.position >= 262144):
-                    eff_batch = 256
-                elif batch > 512 and (self.position >= 32768):
-                    eff_batch = 512
-                elif batch > 1024 and (self.position >= 24576):
-                    eff_batch = 1024
-                else:
-                    eff_batch = batch
+                eff_batch = min(batch, win_batch_cap)
+                if eff_batch > 2048 and self.position >= 16384:
+                    eff_batch = 2048
             else:
                 eff_batch = batch
             chunk = tokens[start:start + eff_batch]
             start += len(chunk)
             is_last = start == total
-            t0 = perf_counter() if adaptive_wddm else 0.0
             result = self.prefill_block(chunk, logits=is_last)
             if not is_last:
-                if adaptive_wddm:
-                    dt = perf_counter() - t0
-                    if self.context >= 196608 or self.position >= 49152:
-                        sleep(max(0.012, 0.04 * dt))
-                    elif self.position >= 32768:
-                        sleep(max(0.008, 0.03 * dt))
-                    elif total > 4096 and dt > 0.20:
-                        sleep(0.005)
-                elif wddm_yield_s and wddm_yield_s > 0.0:
-                    sleep(wddm_yield_s)
+                if wddm_yield_s is not None:
+                    if wddm_yield_s > 0.0:
+                        sleep(wddm_yield_s)
+                elif sys.platform == "win32" and self.position >= 65536:
+                    # Tiny 2ms DWM preemption breather at >=64k (~0.25s total across 256k, zero TDR!)
+                    sleep(0.002)
         if sys.platform == "win32" and self._wide_cap > 0:
             free_b = self.device.free_bytes()
             if (self._wide_cap > 512 and (self.context >= 196608 or free_b < 1400 * 1024 * 1024)) or (
@@ -1179,9 +1194,9 @@ def main():
     parser.add_argument("--kv-type", choices=("q8", "q4"), default=None,
                         help="KV cache quantization for global layers (default: q8 or INKLING_KV_TYPE)")
     parser.add_argument("--photon", type=Path, default=DEFAULT_PHOTON,
-                        help="Path to PHOTON Design B .safetensors weights (or set INKLING_PHOTON)")
+                        help="[EXPERIMENTAL / TEMPORARILY DISABLED — high quality loss; requires INKLING_PHOTON_EXPERIMENTAL=1] Path to PHOTON .safetensors weights (or INKLING_PHOTON)")
     parser.add_argument("--photon-keep-exact", type=str, default=DEFAULT_PHOTON_KEEP_EXACT,
-                        help="Comma-separated global physical layers to keep uncompressed 1:1, e.g. '5,23' (or INKLING_PHOTON_KEEP_EXACT)")
+                        help="[EXPERIMENTAL] Comma-separated global physical layers to keep uncompressed 1:1 when INKLING_PHOTON_EXPERIMENTAL=1 (or INKLING_PHOTON_KEEP_EXACT)")
     parser.add_argument("--runtime", type=Path, default=DEFAULT_REF)
     parser.add_argument("--hip-bin", type=Path, default=HIP_BIN)
     parser.add_argument("--gguf-source", type=Path, default=GGUF_SOURCE)

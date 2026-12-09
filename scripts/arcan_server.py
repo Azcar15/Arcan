@@ -1219,18 +1219,18 @@ def main():
     parser.add_argument("--draft", type=Path, default=Path(env_draft) if env_draft else None,
                         help="Path to DFlash2 draft directory (enables lossless MTP + SAM speculative decoding; or set INKLING_DFLASH2_DRAFT)")
     parser.add_argument("--draft-wquant", choices=("auto", "q8", "q4"), default=None,
-                        help="DFlash2 draft weight quantization (default: auto = q8 <196k, q4 >=196k)")
+                        help="DFlash2 draft weight quantization (default: auto = q4 on <=20 GB Windows WDDM, q8 when >5.8 GiB headroom / Linux)")
     parser.add_argument("--draft-cbquant", choices=("auto", "bf16", "q8"), default=None,
-                        help="DFlash2 codebook quantization (default: auto = bf16 <196k, q8 >=196k)")
+                        help="DFlash2 codebook quantization (default: auto = q8 on <=20 GB Windows WDDM, bf16 when >5.8 GiB headroom / Linux)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--context", type=int, default=32768)
     parser.add_argument("--kv-type", choices=("q8", "q4"), default=None,
                         help="KV cache quantization for global layers (default: q8, or INKLING_KV_TYPE)")
     parser.add_argument("--photon", type=Path, default=DEFAULT_PHOTON,
-                        help="Path to PHOTON Design B .safetensors weights (or set INKLING_PHOTON)")
+                        help="[EXPERIMENTAL / TEMPORARILY DISABLED — high quality loss; requires INKLING_PHOTON_EXPERIMENTAL=1] Path to PHOTON .safetensors weights (or INKLING_PHOTON)")
     parser.add_argument("--photon-keep-exact", type=str, default=DEFAULT_PHOTON_KEEP_EXACT,
-                        help="Comma-separated global physical layers to keep uncompressed 1:1, e.g. '5,23' (or INKLING_PHOTON_KEEP_EXACT)")
+                        help="[EXPERIMENTAL] Comma-separated global physical layers to keep uncompressed 1:1 when INKLING_PHOTON_EXPERIMENTAL=1 (or INKLING_PHOTON_KEEP_EXACT)")
     parser.add_argument("--prefill-batch", type=int, choices=range(1, 2049), default=2048, metavar="1..2048")
     parser.add_argument("--hip-graph", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--model-name", default=None)

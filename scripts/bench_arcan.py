@@ -145,8 +145,12 @@ def run_resident(model: Path, hip_bin: Path, gguf_source: Path | None, max_resid
         seed_end = 0
         pf_map = {}
         pos = 0
+        free_b_pf = decoder.device.free_bytes()
+        pf_bs = 2048 if (not sys.platform == "win32" or free_b_pf >= 1200 * 1024 * 1024) else (
+            1024 if free_b_pf >= 800 * 1024 * 1024 else 512
+        )
         while pos < max_resident:
-            bs = 256 if (sys.platform == "win32" and (max_resident >= 98304 or pos >= 32768)) else 512
+            bs = pf_bs
             end = min(max_resident, pos + bs)
             actual = end - pos
             t0 = perf_counter()
@@ -164,8 +168,6 @@ def run_resident(model: Path, hip_bin: Path, gguf_source: Path | None, max_resid
                     flush=True,
                 )
             pos = end
-            if sys.platform == "win32" and max_resident >= 98304 and pos < max_resident:
-                sleep(max(0.030, 0.15 * dt))
 
         decoder.release_wide()
 

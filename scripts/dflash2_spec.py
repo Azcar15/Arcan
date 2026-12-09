@@ -67,6 +67,7 @@ class DFlash2Weights(C.Structure):
         ("selector_pred_cb", P),
         ("selector_succ_cb", P),
         ("layers", DFlash2LayerWeights * DFLASH_LAYERS),
+        ("target_head_bits", I),
     ]
 
 
@@ -430,8 +431,28 @@ class DFlash2Draft:
 
         wq_raw = (weight_quant if weight_quant is not None else os.environ.get("INKLING_DFLASH2_WQUANT", "auto")).strip().lower()
         cbq_raw = (cb_quant if cb_quant is not None else os.environ.get("INKLING_DFLASH2_CBQUANT", "auto")).strip().lower()
-        wq = ("q8" if decoder.context < 196608 else "q4") if wq_raw == "auto" else wq_raw
-        cbq = ("bf16" if decoder.context < 196608 else "q8") if cbq_raw == "auto" else cbq_raw
+        want_q8_w = decoder.context < 196608
+        want_bf16_cb = decoder.context < 196608
+        if wq_raw == "auto" or cbq_raw == "auto":
+            try:
+                free_now = int(self.device.free_bytes())
+                kv_st = decoder.kv_stats()
+                future_kv = max(0, kv_st["max_pages"] - kv_st["allocated_pages"]) * kv_st["page_bytes"]
+                proj_free_mib = (free_now - future_kv) / (1024 * 1024)
+                if sys.platform == "win32":
+                    # On 20 GB Windows WDDM GPUs (RX 7900 XT), q4 weights + q8 codebook saves ~265 MiB VRAM
+                    # to stay safely above the WDDM residency cliff AND runs faster on real coding workloads.
+                    # Only promote auto to q8/bf16 when ample >5.8 GiB headroom remains (e.g. >=24 GB GPUs).
+                    want_q8_w = (proj_free_mib >= 5800.0)
+                    want_bf16_cb = (proj_free_mib >= 5800.0)
+                else:
+                    want_q8_w = (proj_free_mib >= 1024.0)
+                    want_bf16_cb = (proj_free_mib >= 1024.0)
+            except Exception:
+                want_q8_w = decoder.context < 196608
+                want_bf16_cb = decoder.context < 196608
+        wq = ("q8" if want_q8_w else "q4") if wq_raw == "auto" else wq_raw
+        cbq = ("bf16" if want_bf16_cb else "q8") if cbq_raw == "auto" else cbq_raw
         if q4_head is None:
             qh_raw = os.environ.get("INKLING_DFLASH2_Q4_HEAD", "0").strip().lower()
             qh_mode: bool | str = True if qh_raw in ("1", "true", "yes", "on") else (False if qh_raw in ("0", "false", "no", "off") else "auto")
@@ -481,6 +502,12 @@ class DFlash2Draft:
             self._fn_set_step_aux = bind(self.decode_dll, "inkling_session_set_step_aux", [P, P])
         except AttributeError:
             self._fn_set_step_aux = None
+        try:
+            self._fn_get_head_shadow = bind(
+                self.decode_dll, "inkling_session_get_head_shadow", [P, C.POINTER(P), C.POINTER(I)]
+            )
+        except AttributeError:
+            self._fn_get_head_shadow = None
 
         # DFlash2 bindings
         self._fn_q_bf16 = bind(self.dflash_dll, "inkling_dflash2_quantize_bf16_to_q8tile16", [P, P, I, I, P])
@@ -530,6 +557,18 @@ class DFlash2Draft:
                 C.c_float, C.c_float, C.c_float, C.POINTER(C.POINTER(DFlash2SampleOut)),
             ],
         )
+        try:
+            self._fn_prep_sample_tree = bind(
+                self.dflash_dll,
+                "inkling_dflash2_prep_verify_sample_tree",
+                [
+                    P, P, I, I, C.c_float, C.POINTER(I), C.POINTER(C.c_uint16),
+                    C.POINTER(I), C.POINTER(I), I,
+                    C.c_float, C.c_float, C.c_float, C.POINTER(C.POINTER(DFlash2SampleOut)),
+                ],
+            )
+        except AttributeError:
+            self._fn_prep_sample_tree = None
 
         t0 = time.perf_counter()
         self.weights = DFlash2Weights()
@@ -769,6 +808,7 @@ class DFlash2Draft:
                         self._htod(dst, raw)
                     setattr(obj, field, dst)
 
+                w.target_head_bits = 0
                 if self.use_q4_head and head_q4_off >= 0:
                     dst_head = P(slab_base + head_q4_off)
                     check(
@@ -777,6 +817,15 @@ class DFlash2Draft:
                     )
                     self._sync()
                     w.target_head_q4 = dst_head
+                elif self._fn_get_head_shadow is not None:
+                    df_hb_env = os.environ.get("INKLING_DFLASH2_HEAD_BITS", "auto").strip().lower()
+                    if df_hb_env not in ("8", "q8", "off", "0"):
+                        sh_ptr = P()
+                        sh_bits = I(0)
+                        if self._fn_get_head_shadow(self.decoder.handle, C.byref(sh_ptr), C.byref(sh_bits)) == 0:
+                            if sh_ptr.value and int(sh_bits.value) in (2, 4):
+                                w.target_head_q4 = sh_ptr
+                                w.target_head_bits = int(sh_bits.value)
             finally:
                 self.device.call("hipFree", d_stage)
 
@@ -820,39 +869,53 @@ class DFlash2Draft:
         self.pending_aux_start = 0
 
     @staticmethod
-    def estimate_tv_for_pos(pos: int, greedy: bool = False) -> dict[int, float]:
-        """Position-aware verify latency baseline (ms) calibrated on RX 7900 XT (v20.8+ pb8, pos=0..256k)."""
+    def estimate_tv_for_pos(pos: int, greedy: bool = False, kv_type: str = "q4") -> dict[int, float]:
+        """Position- and KV-aware real-token verify latency baseline (ms) calibrated on RX 7900 XT (gfx1100)."""
         pos_k = max(0.0, float(pos) / 1000.0)
-        lv_bump = 0.65 if pos >= 4096 else 0.0
+        lv_bump = 0.55 if pos >= 4096 else 0.0
         g_off = -0.22 if greedy else 0.0
+        if str(kv_type).lower() == "q8":
+            return {
+                4:  12.32 + lv_bump + 0.064 * pos_k + g_off,
+                8:  15.67 + lv_bump + 0.063 * pos_k + g_off,
+                12: 18.87 + lv_bump + 0.114 * pos_k + g_off,
+                16: 21.47 + lv_bump + 0.122 * pos_k + g_off,
+                24: 27.00 + lv_bump + 0.155 * pos_k + g_off,
+                32: 32.00 + lv_bump + 0.185 * pos_k + g_off,
+                48: 43.00 + lv_bump + 0.235 * pos_k + g_off,
+                64: 52.00 + lv_bump + 0.280 * pos_k + g_off,
+            }
         return {
-            4:  12.46 + lv_bump + 0.068 * pos_k + g_off,
-            8:  15.83 + lv_bump + 0.092 * pos_k + g_off,
-            12: 18.95 + lv_bump + 0.128 * pos_k + g_off,
-            16: 21.70 + lv_bump + 0.155 * pos_k + g_off,
-            24: 27.50 + lv_bump + 0.180 * pos_k + g_off,
-            32: 32.50 + lv_bump + 0.210 * pos_k + g_off,
-            48: 43.90 + lv_bump + 0.250 * pos_k + g_off,
-            64: 52.90 + lv_bump + 0.290 * pos_k + g_off,
+            4:  12.32 + lv_bump + 0.056 * pos_k + g_off,
+            8:  15.67 + lv_bump + 0.062 * pos_k + g_off,
+            12: 18.87 + lv_bump + 0.066 * pos_k + g_off,
+            16: 21.47 + lv_bump + 0.080 * pos_k + g_off,
+            24: 26.80 + lv_bump + 0.115 * pos_k + g_off,
+            32: 31.80 + lv_bump + 0.145 * pos_k + g_off,
+            48: 42.80 + lv_bump + 0.190 * pos_k + g_off,
+            64: 51.80 + lv_bump + 0.235 * pos_k + g_off,
         }
 
     def sync_tv_ema_for_pos(self, pos: int, greedy: bool = False):
         """Re-center _tv_ema whenever context depth shifts significantly (>4k), mode flips, or on cold start."""
+        kv_t = getattr(self.decoder, "kv_type", "q4")
         prev_pos = getattr(self, "_tv_ema_pos", None)
         prev_greedy = getattr(self, "_tv_ema_greedy", None)
-        if prev_pos is None or prev_greedy != bool(greedy) or abs(int(pos) - int(prev_pos)) >= 4096 or not hasattr(self, "_tv_ema"):
-            self._tv_ema = self.estimate_tv_for_pos(pos, greedy=greedy)
+        prev_kv = getattr(self, "_tv_ema_kv", None)
+        if prev_pos is None or prev_greedy != bool(greedy) or prev_kv != kv_t or abs(int(pos) - int(prev_pos)) >= 4096 or not hasattr(self, "_tv_ema"):
+            self._tv_ema = self.estimate_tv_for_pos(pos, greedy=greedy, kv_type=kv_t)
             self._tv_ema_base = dict(self._tv_ema)
             self._tv_ema_pos = int(pos)
             self._tv_ema_greedy = bool(greedy)
+            self._tv_ema_kv = kv_t
             self._tv_ema_updates = {}
         if not hasattr(self, "_verify_b_hits"):
             self._verify_b_hits: dict[tuple[int, bool], int] = {}
         if not hasattr(self, "_td_ema"):
             if getattr(self, "weight_quant", "q8") == "q4":
-                self._td_ema = {8: 1.56, 12: 1.67, 16: 1.80}
+                self._td_ema = {8: 1.48, 12: 1.65, 16: 1.82}
             else:
-                self._td_ema = {8: 1.88, 12: 1.93, 16: 2.05}
+                self._td_ema = {8: 1.72, 12: 1.83, 16: 1.94}
 
     def free_mib(self) -> float:
         return float(self.device.free_bytes()) / (1024.0 * 1024.0)
@@ -1141,6 +1204,11 @@ class DFlash2Draft:
         top_k: int = 0,
         top_p: float = 1.0,
         min_p: float = 0.0,
+        recent_ids: list[int] | None = None,
+        repeat_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
+        repeat_last_n: int = 256,
     ) -> tuple[list[int], list[int]]:
         """Run begin_draft() + inkling_session_verify_tree() + 100% lossless deterministic tree verification (T>0)."""
         assert self._fn_verify_tree is not None
@@ -1166,26 +1234,59 @@ class DFlash2Draft:
         )
         dec.position += n
 
+        has_pen = (repeat_penalty != 1.0) or (presence_penalty != 0.0) or (frequency_penalty != 0.0)
+        pen_ids_c = None
+        pen_cnts_c = None
+        pen_len = 0
+        if has_pen and recent_ids and repeat_last_n != 0:
+            past = recent_ids if repeat_last_n < 0 else recent_ids[-repeat_last_n:]
+            u_ids, u_cnts = np.unique(np.asarray(past, dtype=np.int32), return_counts=True)
+            pen_len = min(int(u_ids.size), 512)
+            if pen_len > 0:
+                pen_ids_c = (I * pen_len)(*u_ids[:pen_len].tolist())
+                pen_cnts_c = (I * pen_len)(*u_cnts[:pen_len].astype(np.int32).tolist())
+
         temp = max(float(temperature), 1e-6)
         out_ptr = C.POINTER(DFlash2SampleOut)()
-        check(
-            self._fn_prep_sample(
-                self.handle,
-                self.d_logits8,
-                n,
-                VOCAB,
-                C.c_float(temp),
-                None,
-                None,
-                None,
-                0,
-                C.c_float(1.0),
-                C.c_float(0.0),
-                C.c_float(0.0),
-                C.byref(out_ptr),
-            ),
-            "inkling_dflash2_prep_verify_sample",
-        )
+        if has_pen and self._fn_prep_sample_tree is not None:
+            check(
+                self._fn_prep_sample_tree(
+                    self.handle,
+                    self.d_logits8,
+                    n,
+                    VOCAB,
+                    C.c_float(temp),
+                    c_toks,
+                    c_msk,
+                    pen_ids_c,
+                    pen_cnts_c,
+                    pen_len,
+                    C.c_float(float(repeat_penalty)),
+                    C.c_float(float(presence_penalty)),
+                    C.c_float(float(frequency_penalty)),
+                    C.byref(out_ptr),
+                ),
+                "inkling_dflash2_prep_verify_sample_tree",
+            )
+        else:
+            check(
+                self._fn_prep_sample(
+                    self.handle,
+                    self.d_logits8,
+                    n,
+                    VOCAB,
+                    C.c_float(temp),
+                    None,
+                    None,
+                    None,
+                    0,
+                    C.c_float(1.0),
+                    C.c_float(0.0),
+                    C.c_float(0.0),
+                    C.byref(out_ptr),
+                ),
+                "inkling_dflash2_prep_verify_sample",
+            )
         sample_out = out_ptr.contents
         inv_temp = 1.0 / temp
         mass_thresh = top_p if top_p < 1.0 else 0.9995
@@ -1881,7 +1982,7 @@ class DFlash2Draft:
         b12_trigger_acc: int = 5,
         b12_ema_thresh: float = 3.5,
         always_draft_b12: bool = True,
-        use_b16: bool = False,
+        use_b16: bool | None = None,
         b16_trigger_acc: int = 9,
         b16_ema_thresh: float = 6.5,
         always_draft_b16: bool = False,
@@ -1929,7 +2030,13 @@ class DFlash2Draft:
             and self._fn_step_draft_tree is not None
         )
         want_tree = (os.environ.get("INKLING_DFLASH2_TREE", "1").strip() != "0") if use_tree is None else bool(use_tree)
-        eff_use_tree = bool(can_tree_hw and want_tree and (greedy or not has_pen))
+        eff_use_tree = bool(can_tree_hw and want_tree and (greedy or not has_pen or self._fn_prep_sample_tree is not None))
+        env_b16 = os.environ.get("INKLING_DFLASH2_USE_B16", "").strip().lower()
+        if use_b16 is None:
+            eff_use_b16 = (env_b16 in ("1", "true", "yes", "on")) or (env_b16 == "" and len(prompt_tokens) >= 8192)
+        else:
+            eff_use_b16 = bool(use_b16)
+        eff_always_b16 = bool(always_draft_b16)
         eff_b48 = sam_allow_b48 and greedy
         eff_b64 = sam_allow_b64 and greedy
 
@@ -2045,11 +2152,11 @@ class DFlash2Draft:
         eff_direct_thresh = float(direct_below_tok_s)
         if allow_direct_fb and eff_direct_thresh <= 0.0:
             if p_now < 8192:
-                eff_direct_thresh = 134.0 if greedy else 128.0
+                eff_direct_thresh = 162.0 if greedy else 152.0
             elif p_now < 32768:
-                eff_direct_thresh = 120.0 if greedy else 114.0
+                eff_direct_thresh = 146.0 if greedy else 138.0
             else:
-                eff_direct_thresh = 88.0 if greedy else 82.0
+                eff_direct_thresh = 128.0 if greedy else 120.0
         direct_mode = False
         direct_tokens = 0
         direct_since_probe = 0
@@ -2070,7 +2177,8 @@ class DFlash2Draft:
         if allow_direct_fb or can_step_b1:
             self.enable_step_aux(True)
         # Isolated single-step B=1 fallbacks run uncaptured until >=6 hits (b1_evict_hits guard in C++)
-        tv1_est = 7.90 + 0.011 * max(0.0, float(p_now) / 1000.0) + (0.0 if greedy else 0.25)
+        kv_is_q8 = (str(getattr(dec, "kv_type", "q4")).lower() == "q8")
+        tv1_est = 7.55 + (0.035 if kv_is_q8 else 0.025) * max(0.0, float(p_now) / 1000.0) + (0.0 if greedy else 0.25)
 
         t_gen0 = time.perf_counter()
         step_rng_idx = 0
@@ -2269,8 +2377,8 @@ class DFlash2Draft:
                     sam_cooldown -= 1
                 want_df_b16 = bool(
                     adaptive_b
-                    and use_b16
-                    and (always_draft_b16 or hot_streak_b16 or (steps > 0 and acc_ema >= b16_ema_thresh))
+                    and eff_use_b16
+                    and (eff_always_b16 or hot_streak_b16 or (steps > 0 and acc_ema >= b16_ema_thresh))
                     and rem_lim >= 13
                     and rem_ctx >= 16
                     and _can_use_b(16)
@@ -2322,7 +2430,7 @@ class DFlash2Draft:
                                 continue
                             if b_opt == 12 and not use_b12:
                                 continue
-                            if b_opt == 16 and not use_b16:
+                            if b_opt == 16 and not eff_use_b16:
                                 continue
                             if b_opt == 8 or _can_use_b(b_opt):
                                 raw_extra = max(0.0, float(tout.est_tau[b_opt - 1]) - 1.0)
@@ -2716,6 +2824,11 @@ class DFlash2Draft:
                         top_k=top_k,
                         top_p=top_p,
                         min_p=min_p,
+                        recent_ids=history_ids,
+                        repeat_penalty=repeat_penalty,
+                        presence_penalty=presence_penalty,
+                        frequency_penalty=frequency_penalty,
+                        repeat_last_n=repeat_last_n,
                     )
                 acc_drafts = len(acc_path) - 1
                 bonus = int(emitted[-1])

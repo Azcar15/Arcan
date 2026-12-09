@@ -6,6 +6,11 @@
 constexpr int fused_grid = 168;
 constexpr int mega_run_grid = 216;
 constexpr int fused_row_tiles = 144;
+
+template<typename T>
+__device__ __forceinline__ T inkling_ctrl_load(const T * p, bool nt) {
+    return nt ? inkling_ntload(p) : inkling_gload(p);
+}
 constexpr int fused_intermediate = 1152;
 constexpr int fused_routes = 8;
 constexpr int fused_experts = 128;
@@ -52,6 +57,8 @@ struct FusedTailDesc {
     const __half * next_ctrl_forget_q8_sc;
     const float * next_ctrl_norm;
     int32_t next_mode;
+    int32_t wo_cached;
+    int32_t router_nt;
 };
 
 struct FusedIQ4Raw {
@@ -221,6 +228,8 @@ __device__ __forceinline__ float fused_eval_tile_vgpr(
     acc_hi = inkling_sudot4(mega_nvfp4_lookup_4(raw.v.x >> 4), xv.qhi.x, acc_hi);
     acc_lo = inkling_sudot4(mega_nvfp4_lookup_4(raw.v.y), xv.qlo.y, acc_lo);
     acc_hi = inkling_sudot4(mega_nvfp4_lookup_4(raw.v.y >> 4), xv.qhi.y, acc_hi);
+    const float d_lo = mega_ue4m3_to_f32(raw.sc_pair & 0xFFu);
+    const float d_hi = mega_ue4m3_to_f32(raw.sc_pair >> 8);
 #if defined(__HIP_DEVICE_COMPILE__)
     __builtin_amdgcn_sched_barrier(0);
 #endif
@@ -228,8 +237,6 @@ __device__ __forceinline__ float fused_eval_tile_vgpr(
     acc_hi = inkling_sudot4(mega_nvfp4_lookup_4(raw.v.z >> 4), xv.qhi.z, acc_hi);
     acc_lo = inkling_sudot4(mega_nvfp4_lookup_4(raw.v.w), xv.qlo.w, acc_lo);
     acc_hi = inkling_sudot4(mega_nvfp4_lookup_4(raw.v.w >> 4), xv.qhi.w, acc_hi);
-    const float d_lo = mega_ue4m3_to_f32(raw.sc_pair & 0xFFu);
-    const float d_hi = mega_ue4m3_to_f32(raw.sc_pair >> 8);
     return fmaf(float(acc_lo), d_lo, float(acc_hi) * d_hi) * xv.scale;
 }
 
@@ -563,10 +570,11 @@ __device__ __forceinline__ void fused_router_compute_logit(
         }
     } else {
         if (tid < 144) {
+            const bool r_nt = (readfirst_dec_i(d->router_nt) != 0);
             const uint4 * __restrict__ r_q4 = reinterpret_cast<const uint4 *>(d->router_q8_q + size_t(bid) * width);
             const __half * __restrict__ r_sc = d->router_q8_sc + size_t(bid) * (width / 32);
-            const uint4 wq = inkling_gload(r_q4 + tid);
-            const __half sc = inkling_gload(r_sc + (tid >> 1));
+            const uint4 wq = inkling_ctrl_load(r_q4 + tid, r_nt);
+            const __half sc = inkling_ctrl_load(r_sc + (tid >> 1), r_nt);
             acc = dot_q8_u4_f4x4(wq, __half2float(sc),
                 ag4[tid * 4 + 0], ag4[tid * 4 + 1], ag4[tid * 4 + 2], ag4[tid * 4 + 3], 0.0f);
         }
@@ -592,12 +600,13 @@ __device__ __forceinline__ void fused_router_compute_logit_q8_ovl(
         float * __restrict__ router_probs, float * __restrict__ router_scores) {
     float acc = 0.0f;
     if (tid < 144) {
+        const bool r_nt = (readfirst_dec_i(d->router_nt) != 0);
         const int kb = tid >> 1;
         const int hq = tid & 1;
         const uint4 * __restrict__ r_q4 = reinterpret_cast<const uint4 *>(d->router_q8_q + size_t(bid) * width);
         const __half * __restrict__ r_sc = d->router_q8_sc + size_t(bid) * (width / 32);
-        const uint4 wq = inkling_gload(r_q4 + tid);
-        const float wsc = __half2float(inkling_gload(r_sc + kb));
+        const uint4 wq = inkling_ctrl_load(r_q4 + tid, r_nt);
+        const float wsc = __half2float(inkling_ctrl_load(r_sc + kb, r_nt));
         const uint4 xq = inkling_gload(reinterpret_cast<const uint4 *>(&x_q8[kb].q[hq * 4]));
         const float xsc = x_q8[kb].scale;
         int32_t dot = inkling_sudot4(wq.x, xq.x, 0);
@@ -654,13 +663,9 @@ union FusedTailShared {
         alignas(16) uint4 x_q[width / 32][2];
         float x_sc[width / 32];
         float partials[2][4][32];
-        float ue4m3_lut[128];
     } gu;
     struct {
-        alignas(16) uint4 x_q[fused_routes][fused_intermediate / 32][2];
-        float x_sc[fused_routes][fused_intermediate / 32];
         float partials[8][16];
-        float ue4m3_lut[128];
     } dn;
     struct {
         float inv[5];
@@ -682,7 +687,16 @@ __device__ __forceinline__ void fused_wo_stage(
     constexpr int k_blocks = q_width / 32; // 96
     Scratch * __restrict__ s = d->scratch;
     const Q8Tile16 * __restrict__ tiles = d->wo + size_t(bid) * k_blocks;
-    float sum = dot_q8_tile16_range_pipelined<8, k_blocks, NtWo>(tiles, s->attn_q8, k_blocks, wave_id, lane, r, hq);
+    float sum;
+    if constexpr (NtWo) {
+        if (readfirst_dec_i(d->wo_cached) != 0) {
+            sum = dot_q8_tile16_range_pipelined<8, k_blocks, false>(tiles, s->attn_q8, k_blocks, wave_id, lane, r, hq);
+        } else {
+            sum = dot_q8_tile16_range_pipelined<8, k_blocks, true>(tiles, s->attn_q8, k_blocks, wave_id, lane, r, hq);
+        }
+    } else {
+        sum = dot_q8_tile16_range_pipelined<8, k_blocks, false>(tiles, s->attn_q8, k_blocks, wave_id, lane, r, hq);
+    }
     sum = wave_xor1_add_dec(sum);
     if (hq == 0) smem.wo.partials[wave_id][r] = sum;
     lds_sync();
@@ -808,11 +822,24 @@ __device__ __forceinline__ bool fused_ffn_read_router_stage(
                 const float w4 = (row_count > 4) ? exp2f((sw4 - top) * log2e) : 0.0f;
                 const float inv_tot = 1.0f / ((w0 + w1) + (w2 + w3) + w4);
                 const int idx32 = bid * 32 + lane;
-                float a0 = (w0 * (smem.ffn.inv[0] * inv_tot)) * d->ffn_rows[0][idx32];
-                if (row_count > 1) a0 = fmaf(w1 * (smem.ffn.inv[1] * inv_tot), d->ffn_rows[1][idx32], a0);
-                if (row_count > 2) a0 = fmaf(w2 * (smem.ffn.inv[2] * inv_tot), d->ffn_rows[2][idx32], a0);
-                if (row_count > 3) a0 = fmaf(w3 * (smem.ffn.inv[3] * inv_tot), d->ffn_rows[3][idx32], a0);
-                if (row_count > 4) a0 = fmaf(w4 * (smem.ffn.inv[4] * inv_tot), d->ffn_rows[4][idx32], a0);
+                const float * __restrict__ r0 = d->ffn_rows[0];
+                const float * __restrict__ r1 = (row_count > 1) ? d->ffn_rows[1] : r0;
+                const float * __restrict__ r2 = (row_count > 2) ? d->ffn_rows[2] : r0;
+                const float * __restrict__ r3 = (row_count > 3) ? d->ffn_rows[3] : r0;
+                const float * __restrict__ r4 = (row_count > 4) ? d->ffn_rows[4] : r0;
+                const float v0 = inkling_gload(r0 + idx32);
+                const float v1 = inkling_gload(r1 + idx32);
+                const float v2 = inkling_gload(r2 + idx32);
+                const float v3 = inkling_gload(r3 + idx32);
+                const float v4 = inkling_gload(r4 + idx32);
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+                float a0 = (w0 * (smem.ffn.inv[0] * inv_tot)) * v0;
+                if (row_count > 1) a0 = fmaf(w1 * (smem.ffn.inv[1] * inv_tot), v1, a0);
+                if (row_count > 2) a0 = fmaf(w2 * (smem.ffn.inv[2] * inv_tot), v2, a0);
+                if (row_count > 3) a0 = fmaf(w3 * (smem.ffn.inv[3] * inv_tot), v3, a0);
+                if (row_count > 4) a0 = fmaf(w4 * (smem.ffn.inv[4] * inv_tot), v4, a0);
                 const float sq0 = wave_sum_dpp32(a0 * a0);
                 if (lane == 0) dr_out_sq[bid] = sq0;
                 const float y = a0 * gamma[idx32];
@@ -849,7 +876,7 @@ __device__ __forceinline__ bool fused_ffn_read_router_stage(
 template<class TileQuant, bool NtMoe = false, bool DynamicGu = false, bool ApplyRms3 = false, int GridN = fused_grid>
 __device__ __forceinline__ bool fused_gate_up_stage(
         const FusedTailDesc * __restrict__ d, int bid,
-        FusedTailShared & smem, const int * __restrict__ s_experts, int salt,
+        FusedTailShared & smem, const int * __restrict__ s_experts, const float * __restrict__ s_ue4m3_lut, int salt,
         bool xr = false, int xr_slot = -1) {
     const int tid = mega_stage_tid(salt);
     const int wave_id = readfirst_dec_i(tid >> 5);
@@ -868,7 +895,7 @@ __device__ __forceinline__ bool fused_gate_up_stage(
     const TileQuant * __restrict__ gu_base = static_cast<const TileQuant *>(d->gate_up);
     Scratch * __restrict__ s = d->scratch;
 
-    // Cache input_q8[3] (2592 B) + bit-exact UE4M3 LUT (512 B) once into LDS!
+    // Cache input_q8[3] (2592 B) once into LDS; UE4M3 scales decoded inline via 5-op VALU (zero LDS bank conflicts).
     if (tid < k_blocks * 2) {
         const int kb = tid >> 1;
         const int hq = tid & 1;
@@ -877,9 +904,6 @@ __device__ __forceinline__ bool fused_gate_up_stage(
         const int kb = tid - k_blocks * 2;
         const float x_inv = ApplyRms3 ? readfirst_dec_f(s->rms[3]) : 1.0f;
         smem.gu.x_sc[kb] = inkling_gload(&s->input_q8[3][kb].scale) * x_inv;
-    }
-    if constexpr (std::is_same_v<TileQuant, MegaNVFP4Tile16>) {
-        if (tid < 128) smem.gu.ue4m3_lut[tid] = mega_ue4m3_to_f32(uint32_t(tid));
     }
     lds_sync();
 
@@ -910,14 +934,14 @@ __device__ __forceinline__ bool fused_gate_up_stage(
 #if defined(__HIP_DEVICE_COMPILE__)
                 __builtin_amdgcn_sched_barrier(0);
 #endif
-                sum += fused_eval_tile_vgpr_lut(wA, xA, smem.gu.ue4m3_lut);
+                sum += fused_eval_tile_vgpr_lut(wA, xA, s_ue4m3_lut);
                 wA = fused_load_tile_uni<NtMoe>(wp, v_off, s_off);
                 wp += 4;
                 const FusedQ8ActVgpr xB{smem.gu.x_q[kB][0], smem.gu.x_q[kB][1], smem.gu.x_sc[kB]};
 #if defined(__HIP_DEVICE_COMPILE__)
                 __builtin_amdgcn_sched_barrier(0);
 #endif
-                sum += fused_eval_tile_vgpr_lut(wB, xB, smem.gu.ue4m3_lut);
+                sum += fused_eval_tile_vgpr_lut(wB, xB, s_ue4m3_lut);
 #if defined(__HIP_DEVICE_COMPILE__)
                 asm("" : "+v"(v_off), "+v"(s_off));
 #endif
@@ -927,9 +951,9 @@ __device__ __forceinline__ bool fused_gate_up_stage(
 #if defined(__HIP_DEVICE_COMPILE__)
             __builtin_amdgcn_sched_barrier(0);
 #endif
-            sum += fused_eval_tile_vgpr_lut(wA, xA, smem.gu.ue4m3_lut);
+            sum += fused_eval_tile_vgpr_lut(wA, xA, s_ue4m3_lut);
             const FusedQ8ActVgpr xB{smem.gu.x_q[68 + ks][0], smem.gu.x_q[68 + ks][1], smem.gu.x_sc[68 + ks]};
-            sum += fused_eval_tile_vgpr_lut(wB, xB, smem.gu.ue4m3_lut);
+            sum += fused_eval_tile_vgpr_lut(wB, xB, s_ue4m3_lut);
         }
         smem.gu.partials[is_up][ks][lane] = sum;
         lds_sync();
@@ -958,7 +982,7 @@ template<class TileQuant, bool WritePrelude, bool NtMoe = false>
 __device__ __forceinline__ void fused_down_stage(
         const FusedTailDesc * __restrict__ d, InputStep step, int bid,
         FusedTailShared & smem, const int * __restrict__ s_experts, const float * __restrict__ s_coeffs,
-        float * __restrict__ s_res_out, int salt) {
+        const float * __restrict__ s_ue4m3_lut, float * __restrict__ s_res_out, int salt) {
     if (bid >= fused_row_tiles) return;
     const int tid = mega_stage_tid(salt);
     const int wave_id = readfirst_dec_i(tid >> 5);
@@ -976,64 +1000,56 @@ __device__ __forceinline__ void fused_down_stage(
     constexpr uint32_t sc_stride = is_q5k ? 8u : 2u;
     const TileQuant * __restrict__ dn_base = static_cast<const TileQuant *>(d->down);
     Scratch * __restrict__ s = d->scratch;
-    // Cache all 8*36 hidden_q8 into LDS + bit-exact UE4M3 LUT (512 B) once!
-    {
-        uint4 (* __restrict__ h_xq)[2] = &smem.dn.x_q[0][0];
-        float * __restrict__ h_xsc = &smem.dn.x_sc[0][0];
-        const InklingQ8Act * __restrict__ h_src = &s->hidden_q8[0][0];
-        h_xq[tid][0] = inkling_gload(reinterpret_cast<const uint4 *>(&h_src[tid].q[0]));
-        h_xq[tid][1] = inkling_gload(reinterpret_cast<const uint4 *>(&h_src[tid].q[4]));
-        h_xsc[tid] = inkling_gload(&h_src[tid].scale);
-        if (tid < 32) {
-            const int j = tid + 256;
-            h_xq[j][0] = inkling_gload(reinterpret_cast<const uint4 *>(&h_src[j].q[0]));
-            h_xq[j][1] = inkling_gload(reinterpret_cast<const uint4 *>(&h_src[j].q[4]));
-            h_xsc[j] = inkling_gload(&h_src[j].scale);
-        }
-        if constexpr (std::is_same_v<TileQuant, MegaNVFP4Tile16>) {
-            if (tid < 128) smem.dn.ue4m3_lut[tid] = mega_ue4m3_to_f32(uint32_t(tid));
-        }
-        lds_sync();
-    }
+    // Stream each wave's own hidden_q8[wave_id][0..35] directly via GL0 (13.5 KB fits in 32 KB GL0,
+    // zero LDS copy, zero prelude lds_sync stall before first down weight DRAM load, inline VALU UE4M3!).
     const TileQuant * __restrict__ wp = dn_base + (size_t(expert) * (width / 16) + bid) * k_blocks;
-    const uint4 (* __restrict__ my_xq)[2] = smem.dn.x_q[wave_id];
-    const float * __restrict__ my_xsc = smem.dn.x_sc[wave_id];
+    const InklingQ8Act * __restrict__ hp = s->hidden_q8[wave_id];
     uint32_t v_off = uint32_t(k_half) * uint32_t(sizeof(TileQuant)) + uint32_t(r) * row_stride;
     uint32_t s_off = uint32_t(k_half) * uint32_t(sizeof(TileQuant)) + sc_base + uint32_t(r) * sc_stride;
+    uint32_t h_off = uint32_t(k_half) * uint32_t(sizeof(InklingQ8Act));
+    auto load_h = [&](const InklingQ8Act * __restrict__ p) -> FusedQ8ActVgpr {
+        const char * base = reinterpret_cast<const char *>(p);
+        return {
+            inkling_gload(reinterpret_cast<const uint4 *>(base + h_off)),
+            inkling_gload(reinterpret_cast<const uint4 *>(base + h_off + 16u)),
+            inkling_gload(reinterpret_cast<const float *>(base + h_off + 32u))
+        };
+    };
     float sum = 0.0f;
     {
         auto wA = fused_load_tile_uni<NtMoe>(wp, v_off, s_off);
+        auto xA = load_h(hp);
         wp += 2;
+        hp += 2;
         #pragma nounroll
         for (int it = 0; it < 8; ++it) {
-            const int kA = it * 4 + k_half;
-            const int kB = kA + 2;
             const auto wB = fused_load_tile_uni<NtMoe>(wp, v_off, s_off);
+            const auto xB = load_h(hp);
             wp += 2;
-            const FusedQ8ActVgpr xA{my_xq[kA][0], my_xq[kA][1], my_xsc[kA]};
+            hp += 2;
 #if defined(__HIP_DEVICE_COMPILE__)
             __builtin_amdgcn_sched_barrier(0);
 #endif
-            sum += fused_eval_tile_vgpr_lut(wA, xA, smem.dn.ue4m3_lut);
+            sum += fused_eval_tile_vgpr_lut(wA, xA, s_ue4m3_lut);
             wA = fused_load_tile_uni<NtMoe>(wp, v_off, s_off);
+            xA = load_h(hp);
             wp += 2;
-            const FusedQ8ActVgpr xB{my_xq[kB][0], my_xq[kB][1], my_xsc[kB]};
+            hp += 2;
 #if defined(__HIP_DEVICE_COMPILE__)
             __builtin_amdgcn_sched_barrier(0);
 #endif
-            sum += fused_eval_tile_vgpr_lut(wB, xB, smem.dn.ue4m3_lut);
+            sum += fused_eval_tile_vgpr_lut(wB, xB, s_ue4m3_lut);
 #if defined(__HIP_DEVICE_COMPILE__)
-            asm("" : "+v"(v_off), "+v"(s_off));
+            asm("" : "+v"(v_off), "+v"(s_off), "+v"(h_off));
 #endif
         }
         const auto wB = fused_load_tile_uni<NtMoe>(wp, v_off, s_off);
-        const FusedQ8ActVgpr xA{my_xq[32 + k_half][0], my_xq[32 + k_half][1], my_xsc[32 + k_half]};
+        const auto xB = load_h(hp);
 #if defined(__HIP_DEVICE_COMPILE__)
         __builtin_amdgcn_sched_barrier(0);
 #endif
-        sum += fused_eval_tile_vgpr_lut(wA, xA, smem.dn.ue4m3_lut);
-        const FusedQ8ActVgpr xB{my_xq[34 + k_half][0], my_xq[34 + k_half][1], my_xsc[34 + k_half]};
-        sum += fused_eval_tile_vgpr_lut(wB, xB, smem.dn.ue4m3_lut);
+        sum += fused_eval_tile_vgpr_lut(wA, xA, s_ue4m3_lut);
+        sum += fused_eval_tile_vgpr_lut(wB, xB, s_ue4m3_lut);
     }
     sum += __shfl_xor(sum, 16, 32);
     if (k_half == 0) smem.dn.partials[wave_id][r] = sum * coeff;
@@ -1200,11 +1216,24 @@ __device__ __forceinline__ bool fused_next_read_coop144(
             const float w4 = (row_count > 4) ? exp2f((sw4 - top) * log2e) : 0.0f;
             const float inv_tot = 1.0f / ((w0 + w1) + (w2 + w3) + w4);
 
-            float raw = (w0 * (smem.nr.inv[0] * inv_tot)) * ((row_count == 1) ? s->residual[0][idx32] : p0[idx32]);
-            if (row_count > 1) raw = fmaf(w1 * (smem.nr.inv[1] * inv_tot), (row_count == 2) ? s->residual[0][idx32] : p1[idx32], raw);
-            if (row_count > 2) raw = fmaf(w2 * (smem.nr.inv[2] * inv_tot), (row_count == 3) ? s->residual[0][idx32] : p2[idx32], raw);
-            if (row_count > 3) raw = fmaf(w3 * (smem.nr.inv[3] * inv_tot), (row_count == 4) ? s->residual[0][idx32] : p3[idx32], raw);
-            if (row_count > 4) raw = fmaf(w4 * (smem.nr.inv[4] * inv_tot), s->residual[0][idx32], raw);
+            const float * __restrict__ r0 = (row_count == 1) ? s->residual[0] : p0;
+            const float * __restrict__ r1 = (row_count == 2) ? s->residual[0] : p1;
+            const float * __restrict__ r2 = (row_count == 3) ? s->residual[0] : p2;
+            const float * __restrict__ r3 = (row_count == 4) ? s->residual[0] : p3;
+            const float * __restrict__ r4 = (row_count > 4) ? s->residual[0] : r0;
+            const float v0 = inkling_gload(r0 + idx32);
+            const float v1 = inkling_gload(r1 + idx32);
+            const float v2 = inkling_gload(r2 + idx32);
+            const float v3 = inkling_gload(r3 + idx32);
+            const float v4 = inkling_gload(r4 + idx32);
+#if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_sched_barrier(0);
+#endif
+            float raw = (w0 * (smem.nr.inv[0] * inv_tot)) * v0;
+            if (row_count > 1) raw = fmaf(w1 * (smem.nr.inv[1] * inv_tot), v1, raw);
+            if (row_count > 2) raw = fmaf(w2 * (smem.nr.inv[2] * inv_tot), v2, raw);
+            if (row_count > 3) raw = fmaf(w3 * (smem.nr.inv[3] * inv_tot), v3, raw);
+            if (row_count > 4) raw = fmaf(w4 * (smem.nr.inv[4] * inv_tot), v4, raw);
             const float sq_raw = wave_sum_dpp32(raw * raw);
             if (lane == 0) {
                 dr_out_sq[st * 72 + kb] = sq_raw;
@@ -1266,16 +1295,20 @@ __global__ __launch_bounds__(256, 4) void fused_moe_gu_down_next_decode(
     __shared__ float s_res_out[16];
     __shared__ int s_experts[fused_routes];
     __shared__ float s_coeffs[fused_routes];
+    __shared__ float s_ue4m3_lut[128];
     const int bid = readfirst_dec_i(int(blockIdx.x));
     Scratch * __restrict__ s = d->scratch;
     if (threadIdx.x < fused_routes) {
         s_experts[threadIdx.x] = s->groups[threadIdx.x].expert;
         s_coeffs[threadIdx.x] = s->weights[threadIdx.x];
     }
+    if constexpr (std::is_same_v<GateQuant, MegaNVFP4Tile16> || std::is_same_v<DownQuant, MegaNVFP4Tile16>) {
+        if (threadIdx.x < 128) s_ue4m3_lut[threadIdx.x] = mega_ue4m3_to_f32(uint32_t(threadIdx.x));
+    }
     lds_sync();
-    if (!fused_gate_up_stage<GateQuant, NtMoe>(d, bid, smem, s_experts, 3)) return;
+    if (!fused_gate_up_stage<GateQuant, NtMoe>(d, bid, smem, s_experts, s_ue4m3_lut, 3)) return;
     if (bid < fused_row_tiles) {
-        fused_down_stage<DownQuant, (NextMode >= 0), NtMoe>(d, step, bid, smem, s_experts, s_coeffs, s_res_out, 4);
+        fused_down_stage<DownQuant, (NextMode >= 0), NtMoe>(d, step, bid, smem, s_experts, s_coeffs, s_ue4m3_lut, s_res_out, 4);
     }
     if constexpr (NextMode >= 0) {
         if (!fused_next_read_coop144<(NextMode == 1)>(s, d->next_read, s_res_out, bid, smem, 5)) return;
@@ -1291,6 +1324,10 @@ __global__ __launch_bounds__(256, 4) void fused_o_ffn_moe_next_decode(
     __shared__ float s_res0[16];
     __shared__ int s_experts[fused_routes];
     __shared__ float s_coeffs[fused_routes];
+    __shared__ float s_ue4m3_lut[128];
+    if constexpr (std::is_same_v<GateQuant, MegaNVFP4Tile16> || std::is_same_v<DownQuant, MegaNVFP4Tile16>) {
+        if (threadIdx.x < 128) s_ue4m3_lut[threadIdx.x] = mega_ue4m3_to_f32(uint32_t(threadIdx.x));
+    }
     const int bid = readfirst_dec_i(int(blockIdx.x));
     Scratch * __restrict__ xs = d->scratch;
     const bool xr = (bid == 0) && (threadIdx.x == 0) && ((xs->xray_flags & 1u) != 0u);
@@ -1300,9 +1337,9 @@ __global__ __launch_bounds__(256, 4) void fused_o_ffn_moe_next_decode(
     }
     xray_mark(xs, xr, 5);
     if (!fused_ffn_read_router_stage(d, bid, smem, s_res_next, s_res0, s_experts, s_coeffs, 2, xr)) return;
-    if (!fused_gate_up_stage<GateQuant, NtMoe, false, true>(d, bid, smem, s_experts, 3, xr, 9)) return;
+    if (!fused_gate_up_stage<GateQuant, NtMoe, false, true>(d, bid, smem, s_experts, s_ue4m3_lut, 3, xr, 9)) return;
     if (bid < fused_row_tiles) {
-        fused_down_stage<DownQuant, (NextMode >= 0), NtMoe>(d, step, bid, smem, s_experts, s_coeffs, s_res_out, 4);
+        fused_down_stage<DownQuant, (NextMode >= 0), NtMoe>(d, step, bid, smem, s_experts, s_coeffs, s_ue4m3_lut, s_res_out, 4);
     }
     xray_mark(xs, xr, 11);
     if constexpr (NextMode >= 0) {
@@ -1347,8 +1384,9 @@ __device__ __forceinline__ bool fused_loop_ffn_ctrl_router_stage(
                     d->ctrl_down_q8_q + (size_t(3) * 64 + bid) * width);
                 const __half * __restrict__ d_sc = d->ctrl_down_q8_sc + (size_t(3) * 64 + bid) * (width / 32);
                 const float4 * __restrict__ x4 = reinterpret_cast<const float4 *>(x_blend_f32);
-                const uint4 wq = inkling_gload(d_q4 + tid);
-                const __half sc = inkling_gload(d_sc + (tid >> 1));
+                const bool ctrl_nt = (s->xray_flags & 8u) != 0u;
+                const uint4 wq = inkling_ctrl_load(d_q4 + tid, ctrl_nt);
+                const __half sc = inkling_ctrl_load(d_sc + (tid >> 1), ctrl_nt);
                 acc = dot_q8_u4_f4x4(wq, __half2float(sc),
                     x4[tid * 4 + 0], x4[tid * 4 + 1], x4[tid * 4 + 2], x4[tid * 4 + 3], 0.0f);
             }
@@ -1426,18 +1464,30 @@ __device__ __forceinline__ bool fused_loop_ffn_ctrl_router_stage(
                 const float w4 = (row_count > 4) ? exp2f((sw4 - top) * log2e) : 0.0f;
                 const float inv_tot = 1.0f / ((w0 + w1) + (w2 + w3) + w4);
                 const int idx32 = bid * 32 + lane;
-                float a0 = (w0 * (smem.lffn.inv[0] * inv_tot)) * d->ffn_rows[0][idx32];
-                if (row_count > 1) a0 = fmaf(w1 * (smem.lffn.inv[1] * inv_tot), d->ffn_rows[1][idx32], a0);
-                if (row_count > 2) a0 = fmaf(w2 * (smem.lffn.inv[2] * inv_tot), d->ffn_rows[2][idx32], a0);
-                if (row_count > 3) a0 = fmaf(w3 * (smem.lffn.inv[3] * inv_tot), d->ffn_rows[3][idx32], a0);
-                if (row_count > 4) a0 = fmaf(w4 * (smem.lffn.inv[4] * inv_tot), d->ffn_rows[4][idx32], a0);
-                x_blend_f32[idx32] = a0;
+                const float * __restrict__ r0 = d->ffn_rows[0];
+                const float * __restrict__ r1 = (row_count > 1) ? d->ffn_rows[1] : r0;
+                const float * __restrict__ r2 = (row_count > 2) ? d->ffn_rows[2] : r0;
+                const float * __restrict__ r3 = (row_count > 3) ? d->ffn_rows[3] : r0;
+                const float * __restrict__ r4 = (row_count > 4) ? d->ffn_rows[4] : r0;
+                const float v0 = inkling_gload(r0 + idx32);
+                const float v1 = inkling_gload(r1 + idx32);
+                const float v2 = inkling_gload(r2 + idx32);
+                const float v3 = inkling_gload(r3 + idx32);
+                const float v4 = inkling_gload(r4 + idx32);
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+                float a0 = (w0 * (smem.lffn.inv[0] * inv_tot)) * v0;
+                if (row_count > 1) a0 = fmaf(w1 * (smem.lffn.inv[1] * inv_tot), v1, a0);
+                if (row_count > 2) a0 = fmaf(w2 * (smem.lffn.inv[2] * inv_tot), v2, a0);
+                if (row_count > 3) a0 = fmaf(w3 * (smem.lffn.inv[3] * inv_tot), v3, a0);
+                if (row_count > 4) a0 = fmaf(w4 * (smem.lffn.inv[4] * inv_tot), v4, a0);
                 const float sq0 = wave_sum_dpp32(a0 * a0);
                 if (lane == 0) dr_out_sq[bid] = sq0;
+                x_blend_f32[idx32] = a0;
             }
         }
         if (!inkling_grid_barrier(&s->mega_bar[0], &s->mega_bar[32], uint32_t(GridN))) return false;
-
         if (bid < 64) {
             float acc = 0.0f;
             if (tid < 144) {
@@ -1445,8 +1495,9 @@ __device__ __forceinline__ bool fused_loop_ffn_ctrl_router_stage(
                     d->ctrl_down_q8_q + (size_t(3) * 64 + bid) * width);
                 const __half * __restrict__ d_sc = d->ctrl_down_q8_sc + (size_t(3) * 64 + bid) * (width / 32);
                 const float4 * __restrict__ x4 = reinterpret_cast<const float4 *>(x_blend_f32);
-                const uint4 wq = inkling_gload(d_q4 + tid);
-                const __half sc = inkling_gload(d_sc + (tid >> 1));
+                const bool ctrl_nt = (s->xray_flags & 8u) != 0u;
+                const uint4 wq = inkling_ctrl_load(d_q4 + tid, ctrl_nt);
+                const __half sc = inkling_ctrl_load(d_sc + (tid >> 1), ctrl_nt);
                 acc = dot_q8_u4_f4x4(wq, __half2float(sc),
                     x4[tid * 4 + 0], x4[tid * 4 + 1], x4[tid * 4 + 2], x4[tid * 4 + 3], 0.0f);
             }
@@ -1481,8 +1532,9 @@ __device__ __forceinline__ bool fused_loop_ffn_ctrl_router_stage(
             const int8_t * __restrict__ gf_q_base = is_f ? d->ctrl_forget_q8_q : d->ctrl_gain_q8_q;
             const __half * __restrict__ gf_sc_base = is_f ? d->ctrl_forget_q8_sc : d->ctrl_gain_q8_sc;
             const size_t row_off = size_t(3) * width + size_t(bid * 32 + row32);
-            const uint4 wq = inkling_gload(reinterpret_cast<const uint4 *>(gf_q_base + row_off * 64) + sub);
-            const __half ws = inkling_gload(gf_sc_base + row_off * 2 + (sub >> 1));
+            const bool ctrl_nt = (s->xray_flags & 8u) != 0u;
+            const uint4 wq = inkling_ctrl_load(reinterpret_cast<const uint4 *>(gf_q_base + row_off * 64) + sub, ctrl_nt);
+            const __half ws = inkling_ctrl_load(gf_sc_base + row_off * 2 + (sub >> 1), ctrl_nt);
             const float4 * __restrict__ z4 = reinterpret_cast<const float4 *>(s->rank_state[3]);
             const float dot = wave_sum_dpp4_dec(dot_q8_u4_f4x4(
                 wq, __half2float(ws), z4[sub * 4 + 0], z4[sub * 4 + 1], z4[sub * 4 + 2], z4[sub * 4 + 3], 0.0f));
@@ -1576,8 +1628,9 @@ __device__ __forceinline__ bool fused_next_loop_attn_ctrl_stage(
                     d->next_ctrl_down_q8_q + size_t(job) * width);
                 const __half * __restrict__ d_sc = d->next_ctrl_down_q8_sc + size_t(job) * (width / 32);
                 const float4 * __restrict__ x4 = reinterpret_cast<const float4 *>(dr_blend);
-                const uint4 wq = inkling_gload(d_q4 + tid);
-                const __half sc = inkling_gload(d_sc + (tid >> 1));
+                const bool ctrl_nt = (s->xray_flags & 8u) != 0u;
+                const uint4 wq = inkling_ctrl_load(d_q4 + tid, ctrl_nt);
+                const __half sc = inkling_ctrl_load(d_sc + (tid >> 1), ctrl_nt);
                 acc = dot_q8_u4_f4x4(wq, __half2float(sc),
                     x4[tid * 4 + 0], x4[tid * 4 + 1], x4[tid * 4 + 2], x4[tid * 4 + 3], 0.0f);
             }
@@ -1640,18 +1693,18 @@ __device__ __forceinline__ bool fused_next_loop_attn_ctrl_stage(
         if (!inkling_grid_barrier(&s->mega_bar[0], &s->mega_bar[32], uint32_t(GridN))) return false;
         xray_mark(s, xr, 21);
 
-        const bool par3_l = (GridN >= 216) && mq;
-        if (m_tile < (par3_l ? 216 : 72)) {
-            const int q_p = par3_l ? readfirst_dec_i((m_tile >= 144) ? 2 : ((m_tile >= 72) ? 1 : 0)) : 0;
-            const int kb_p = par3_l ? readfirst_dec_i(m_tile - q_p * 72) : m_tile;
+        const bool par3 = (GridN >= 216) && mq;
+        if (m_tile < (par3 ? 216 : 72)) {
+            const int st_p = par3 ? readfirst_dec_i((m_tile >= 144) ? 2 : ((m_tile >= 72) ? 1 : 0)) : 0;
+            const int kb_p = par3 ? readfirst_dec_i(m_tile - st_p * 72) : m_tile;
             if (wave_id < row_count) {
                 const float * __restrict__ sq_row = dr_sq + wave_id * 144;
                 float sq_p = (sq_row[lane] + sq_row[32 + lane]) + (sq_row[64 + lane] + sq_row[96 + lane]);
                 if (lane < 16) sq_p += sq_row[128 + lane];
                 const float inv_r = rsqrtf(wave_sum_dpp32(sq_p) / width + ctrl_eps);
                 if (lane == 0) smem.lattn.inv[wave_id] = inv_r;
-                if (par3_l) {
-                    const float * __restrict__ dq_row = dr_dot + q_p * 720 + wave_id * 144;
+                if (par3) {
+                    const float * __restrict__ dq_row = dr_dot + st_p * 720 + wave_id * 144;
                     float dq_p = (dq_row[lane] + dq_row[32 + lane]) + (dq_row[64 + lane] + dq_row[96 + lane]);
                     if (lane < 16) dq_p += dq_row[128 + lane];
                     const float dq_r = wave_sum_dpp32(dq_p);
@@ -1667,14 +1720,16 @@ __device__ __forceinline__ bool fused_next_loop_attn_ctrl_stage(
                 }
             }
             lds_sync();
-            if (par3_l ? (wave_id == 0) : (wave_id < q_count)) {
-                const int q = par3_l ? q_p : wave_id;
-                const int qw = par3_l ? 0 : wave_id;
-                const float sw0 = smem.lattn.w[qw][0];
-                const float sw1 = (row_count > 1) ? smem.lattn.w[qw][1] : -INFINITY;
-                const float sw2 = (row_count > 2) ? smem.lattn.w[qw][2] : -INFINITY;
-                const float sw3 = (row_count > 3) ? smem.lattn.w[qw][3] : -INFINITY;
-                const float sw4 = (row_count > 4) ? smem.lattn.w[qw][4] : -INFINITY;
+            if (par3 ? (wave_id == 0) : (wave_id < q_count)) {
+                const int kb = kb_p;
+                const int idx32 = kb * 32 + lane;
+                const int q_idx = par3 ? st_p : wave_id;
+                const int w_slot = par3 ? 0 : wave_id;
+                const float sw0 = smem.lattn.w[w_slot][0];
+                const float sw1 = (row_count > 1) ? smem.lattn.w[w_slot][1] : -INFINITY;
+                const float sw2 = (row_count > 2) ? smem.lattn.w[w_slot][2] : -INFINITY;
+                const float sw3 = (row_count > 3) ? smem.lattn.w[w_slot][3] : -INFINITY;
+                const float sw4 = (row_count > 4) ? smem.lattn.w[w_slot][4] : -INFINITY;
                 const float top = fmaxf(fmaxf(sw0, sw1), fmaxf(sw2, fmaxf(sw3, sw4)));
                 constexpr float log2e = 1.4426950408889634f;
                 const float w0 = exp2f((sw0 - top) * log2e);
@@ -1683,19 +1738,25 @@ __device__ __forceinline__ bool fused_next_loop_attn_ctrl_stage(
                 const float w3 = (row_count > 3) ? exp2f((sw3 - top) * log2e) : 0.0f;
                 const float w4 = (row_count > 4) ? exp2f((sw4 - top) * log2e) : 0.0f;
                 const float inv_tot = 1.0f / ((w0 + w1) + (w2 + w3) + w4);
-                const int idx32 = kb_p * 32 + lane;
-                float a0 = (w0 * (smem.lattn.inv[0] * inv_tot)) * p0[idx32];
-                if (row_count > 1) a0 = fmaf(w1 * (smem.lattn.inv[1] * inv_tot), p1[idx32], a0);
-                if (row_count > 2) a0 = fmaf(w2 * (smem.lattn.inv[2] * inv_tot), p2[idx32], a0);
-                if (row_count > 3) a0 = fmaf(w3 * (smem.lattn.inv[3] * inv_tot), p3[idx32], a0);
-                if (row_count > 4) a0 = fmaf(w4 * (smem.lattn.inv[4] * inv_tot), p4[idx32], a0);
-                dr_blend[q * width + idx32] = a0;
+                const float v0 = inkling_gload(p0 + idx32);
+                const float v1 = inkling_gload(p1 + idx32);
+                const float v2 = inkling_gload(p2 + idx32);
+                const float v3 = inkling_gload(p3 + idx32);
+                const float v4 = inkling_gload(p4 + idx32);
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
+                float a0 = (w0 * (smem.lattn.inv[0] * inv_tot)) * v0;
+                if (row_count > 1) a0 = fmaf(w1 * (smem.lattn.inv[1] * inv_tot), v1, a0);
+                if (row_count > 2) a0 = fmaf(w2 * (smem.lattn.inv[2] * inv_tot), v2, a0);
+                if (row_count > 3) a0 = fmaf(w3 * (smem.lattn.inv[3] * inv_tot), v3, a0);
+                if (row_count > 4) a0 = fmaf(w4 * (smem.lattn.inv[4] * inv_tot), v4, a0);
                 const float sq0 = wave_sum_dpp32(a0 * a0);
-                if (lane == 0) dr_out_sq[q * 72 + kb_p] = sq0;
+                if (lane == 0) dr_out_sq[q_idx * 72 + kb] = sq0;
+                dr_blend[q_idx * width + idx32] = a0;
             }
         }
         if (!inkling_grid_barrier(&s->mega_bar[0], &s->mega_bar[32], uint32_t(GridN))) return false;
-
         auto run_cd = [&](int job) {
             const int st = readfirst_dec_i(job >> 6);
             const int r_idx = readfirst_dec_i(job & 63);
@@ -1706,8 +1767,9 @@ __device__ __forceinline__ bool fused_next_loop_attn_ctrl_stage(
                     d->next_ctrl_down_q8_q + size_t(job) * width);
                 const __half * __restrict__ d_sc = d->next_ctrl_down_q8_sc + size_t(job) * (width / 32);
                 const float4 * __restrict__ x4 = reinterpret_cast<const float4 *>(dr_blend + q_idx * width);
-                const uint4 wq = inkling_gload(d_q4 + tid);
-                const __half sc = inkling_gload(d_sc + (tid >> 1));
+                const bool ctrl_nt = (s->xray_flags & 8u) != 0u;
+                const uint4 wq = inkling_ctrl_load(d_q4 + tid, ctrl_nt);
+                const __half sc = inkling_ctrl_load(d_sc + (tid >> 1), ctrl_nt);
                 acc = dot_q8_u4_f4x4(wq, __half2float(sc),
                     x4[tid * 4 + 0], x4[tid * 4 + 1], x4[tid * 4 + 2], x4[tid * 4 + 3], 0.0f);
             }
@@ -1753,8 +1815,9 @@ __device__ __forceinline__ bool fused_next_loop_attn_ctrl_stage(
                 const int8_t * __restrict__ gf_q_base = is_f ? d->next_ctrl_forget_q8_q : d->next_ctrl_gain_q8_q;
                 const __half * __restrict__ gf_sc_base = is_f ? d->next_ctrl_forget_q8_sc : d->next_ctrl_gain_q8_sc;
                 const size_t rr = size_t(st) * width + size_t(blk * 32 + row32);
-                const uint4 wq = inkling_gload(reinterpret_cast<const uint4 *>(gf_q_base + rr * 64) + sub);
-                const __half ws = inkling_gload(gf_sc_base + rr * 2 + (sub >> 1));
+                const bool ctrl_nt = (s->xray_flags & 8u) != 0u;
+                const uint4 wq = inkling_ctrl_load(reinterpret_cast<const uint4 *>(gf_q_base + rr * 64) + sub, ctrl_nt);
+                const __half ws = inkling_ctrl_load(gf_sc_base + rr * 2 + (sub >> 1), ctrl_nt);
                 const float4 * __restrict__ z = reinterpret_cast<const float4 *>(s->rank_state[st]);
                 const float dv = wave_sum_dpp4_dec(dot_q8_u4_f4x4(
                     wq, __half2float(ws), z[sub * 4 + 0], z[sub * 4 + 1], z[sub * 4 + 2], z[sub * 4 + 3], 0.0f));
@@ -1849,6 +1912,10 @@ __global__ __launch_bounds__(256, 4) void fused_loop_o_ffn_moe_next_decode(
     __shared__ float s_res0[16];
     __shared__ int s_experts[fused_routes];
     __shared__ float s_coeffs[fused_routes];
+    __shared__ float s_ue4m3_lut[128];
+    if constexpr (std::is_same_v<GateQuant, MegaNVFP4Tile16> || std::is_same_v<DownQuant, MegaNVFP4Tile16>) {
+        if (threadIdx.x < 128) s_ue4m3_lut[threadIdx.x] = mega_ue4m3_to_f32(uint32_t(threadIdx.x));
+    }
     const int bid = readfirst_dec_i(int(blockIdx.x));
     Scratch * __restrict__ xs = d->scratch;
     const bool xr = (bid == 0) && (threadIdx.x == 0) && ((xs->xray_flags & 1u) != 0u);
@@ -1858,9 +1925,9 @@ __global__ __launch_bounds__(256, 4) void fused_loop_o_ffn_moe_next_decode(
     }
     xray_mark(xs, xr, 13);
     if (!fused_loop_ffn_ctrl_router_stage(d, bid, smem, s_res_next, s_res0, s_experts, s_coeffs, 2, xr)) return;
-    if (!fused_gate_up_stage<GateQuant, NtMoe, false, true>(d, bid, smem, s_experts, 3, xr, 18)) return;
+    if (!fused_gate_up_stage<GateQuant, NtMoe, false, true>(d, bid, smem, s_experts, s_ue4m3_lut, 3, xr, 18)) return;
     if (bid < fused_row_tiles) {
-        fused_down_stage<DownQuant, (NextMode >= 0), NtMoe>(d, step, bid, smem, s_experts, s_coeffs, s_res_out, 4);
+        fused_down_stage<DownQuant, (NextMode >= 0), NtMoe>(d, step, bid, smem, s_experts, s_coeffs, s_ue4m3_lut, s_res_out, 4);
     }
     xray_mark(xs, xr, 20);
     if constexpr (NextMode == 0 || NextMode == 1) {
@@ -2033,8 +2100,8 @@ __global__ __launch_bounds__(256, 4) void prepare_pass_fused_q8_decode(
             const float xc = float(h[6][0]), xd = float(h[6][1]), xe = float(h[7][0]), xf = float(h[7][1]);
             const size_t r_base = size_t(s_ch) * 64 + row0;
             auto eval_row = [&](size_t r) -> float {
-                const uint4 wq = inkling_ntload(reinterpret_cast<const uint4 *>(down_msg_q8_q + r * width) + tid);
-                const float wsc = __half2float(inkling_ntload(down_msg_q8_sc + r * k_blocks + kb));
+                const uint4 wq = inkling_gload(reinterpret_cast<const uint4 *>(down_msg_q8_q + r * width) + tid);
+                const float wsc = __half2float(inkling_gload(down_msg_q8_sc + r * k_blocks + kb));
                 auto sb = [](uint32_t w, int sh) -> float {
                     return float(static_cast<int8_t>((w >> sh) & 0xFFu));
                 };
@@ -2105,24 +2172,27 @@ __global__ __launch_bounds__(256, 4) void prepare_pass_fused_q8_decode(
 // FFN/LoopCtrl + Router + MoE GateUp + Down + NextRead + optional aux capture) into 1 launch!
 // ============================================================================
 
+struct MegaRed3Smem {
+    alignas(16) float s_sum[3][8][132];
+    float s_max[3][8];
+    float s_norm[3][8];
+};
+
+template<bool ShortOnly = false>
 union MegaLocalRunShared {
     FusedTailShared ft;
     struct {
         float partials[2][8][16];
         float rms[3];
     } qkv;
-    AttendPrepSmem<128, kv_kind_q8> prep;
+    std::conditional_t<ShortOnly, uint32_t, AttendPrepSmem<128, kv_kind_q8>> prep;
     struct {
         AttendPrepSmem<128, kv_kind_q8> prep;
         alignas(16) float s_sum[8][132];
         float s_max[8];
         float s_norm[8];
     } att1;
-    struct {
-        alignas(16) float s_sum[3][8][132];
-        float s_max[3][8];
-        float s_norm[3][8];
-    } red3;
+    std::conditional_t<ShortOnly, uint32_t, MegaRed3Smem> red3;
     struct {
         float bank_sq[8];
         struct {
@@ -2133,9 +2203,9 @@ union MegaLocalRunShared {
     } prep_pass;
 };
 
-template<int GridN = mega_run_grid>
+template<int GridN = mega_run_grid, bool ShortOnly = false>
 __device__ __forceinline__ bool mega_prepare_pass_core_168(
-        Scratch * __restrict__ s, int bid, MegaLocalRunShared & smem, int salt, bool pre_bar) {
+        Scratch * __restrict__ s, int bid, MegaLocalRunShared<ShortOnly> & smem, int salt, bool pre_bar) {
     if (pre_bar) {
         if (!inkling_grid_barrier(&s->mega_bar[0], &s->mega_bar[32], uint32_t(GridN))) return false;
     }
@@ -2285,8 +2355,9 @@ __device__ __forceinline__ bool mega_prepare_pass_core_168(
             float d_val = 0.0f;
             if (tid < 144) {
                 const size_t r = r_base + r_i;
-                const uint4 wq = inkling_ntload(reinterpret_cast<const uint4 *>(down_msg_q8_q + r * width) + tid);
-                const float wsc = __half2float(inkling_ntload(down_msg_q8_sc + r * k_blocks + kb));
+                const bool ctrl_nt = (s->xray_flags & 8u) != 0u;
+                const uint4 wq = inkling_ctrl_load(reinterpret_cast<const uint4 *>(down_msg_q8_q + r * width) + tid, ctrl_nt);
+                const float wsc = __half2float(inkling_ctrl_load(down_msg_q8_sc + r * k_blocks + kb, ctrl_nt));
                 d_val = dot_q8_u4_f4x4(wq, wsc, x0, x1, x2, x3, 0.0f);
             }
             if (wave_id < 5) {
@@ -2305,11 +2376,11 @@ __device__ __forceinline__ bool mega_prepare_pass_core_168(
     return inkling_grid_barrier(&s->mega_bar[0], &s->mega_bar[32], uint32_t(GridN));
 }
 
-template<int GridN = mega_run_grid>
+template<int GridN = mega_run_grid, bool ShortOnly = false>
 __device__ __forceinline__ bool mega_embed_stage_168(
         Scratch * __restrict__ s, int bid,
         InputStep step, const Step * __restrict__ host_step_src,
-        MegaLocalRunShared & smem, int salt) {
+        MegaLocalRunShared<ShortOnly> & smem, int salt) {
     if (bid == 0) {
         const int tid = mega_stage_tid(salt);
         const int wave_id = readfirst_dec_i(tid >> 5);
@@ -2368,11 +2439,16 @@ __device__ __forceinline__ bool mega_embed_stage_168(
     return inkling_grid_barrier(&s->mega_bar[0], &s->mega_bar[32], uint32_t(GridN));
 }
 
-template<bool NtDense = true, bool ThreeStreams = false, int GridN = mega_run_grid>
+__device__ __forceinline__ bool mega_want_ovl_gate(const Scratch * __restrict__ xs, int pos, bool is_local = false) {
+    const uint32_t f = xs->xray_flags;
+    return ((f & 16u) != 0u) || (((f & 4u) != 0u) && (is_local || pos <= 1024));
+}
+
+template<bool NtDense = true, bool ThreeStreams = false, int GridN = mega_run_grid, bool ShortOnly = false, bool DeferGate = false>
 __device__ __forceinline__ bool mega_qkv_stage_168(
         const FusedQkvDesc * __restrict__ qd, Scratch * __restrict__ xs, int bid,
-        MegaLocalRunShared & smem, int salt, bool xr = false, uint32_t * out_next_attn_gen = nullptr,
-        bool apply_rms = false) {
+        MegaLocalRunShared<ShortOnly> & smem, int salt, bool xr = false, uint32_t * out_next_attn_gen = nullptr,
+        bool apply_rms = false, float * out_gate_rms = nullptr, int pos_cur = 0) {
     const int tid = mega_stage_tid(salt);
     const int wave_id = readfirst_dec_i(tid >> 5);
     const int lane = tid & 31;
@@ -2380,7 +2456,9 @@ __device__ __forceinline__ bool mega_qkv_stage_168(
     const int hq = lane & 1;
     constexpr int blocks = width / 32; // 72
     const Projections & requests = qd->requests;
-    const int total_tiles = readfirst_dec_i(requests.tile16_blocks);
+    const bool ovl_gate = DeferGate && mega_want_ovl_gate(xs, pos_cur, qd->k_dynamic == nullptr);
+    const int total_tiles = readfirst_dec_i(
+        ovl_gate ? (requests.tile16_blocks - (q_width / 16)) : requests.tile16_blocks);
     const int full_end = readfirst_dec_i((total_tiles / GridN) * GridN);
     const int rem_tiles = readfirst_dec_i(total_tiles - full_end);
     const bool use_qsplit = (GridN < 216) && (rem_tiles > 0 && rem_tiles * 4 <= GridN);
@@ -2403,6 +2481,7 @@ __device__ __forceinline__ bool mega_qkv_stage_168(
         }
         lds_sync();
     }
+    if (out_gate_rms) *out_gate_rms = apply_rms ? readfirst_dec_f(smem.qkv.rms[0]) : 1.0f;
 
     const int b_qkv = (GridN == 216) ? readfirst_dec_i(wgp_bal_bid_216(bid)) : bid;
     int pb = 0;
@@ -2820,11 +2899,11 @@ __device__ __forceinline__ void attend_stripe_1head_q4_local(
     }
 }
 
-template<bool NtKv = false>
+template<bool NtKv = false, bool ShortOnly = false, int GridN = mega_run_grid, bool NtDense = true, bool OverlapGate = false>
 __device__ __forceinline__ bool mega_local_attn_stage_168(
         const FusedQkvDesc * __restrict__ qd, Scratch * __restrict__ xs,
-        InputStep step, int bid, MegaLocalRunShared & smem, int salt,
-        bool xr = false, int chunk_cfg = 0, uint32_t next_attn_gen = 0u) {
+        InputStep step, int bid, MegaLocalRunShared<ShortOnly> & smem, int salt,
+        bool xr = false, int chunk_cfg = 0, uint32_t next_attn_gen = 0u, float gate_rms = 1.0f) {
     const int tid = mega_stage_tid(salt);
     const int wave_id = readfirst_dec_i(tid >> 5);
     const int lane = tid & 31;
@@ -2836,11 +2915,52 @@ __device__ __forceinline__ bool mega_local_attn_stage_168(
     const int l_chk = readfirst_dec_i((chunk_cfg >> 16) & 0xFF);
     const Slot slot = qd->slot;
     const bool is_q4 = (slot.kv_kind == kv_kind_q4);
+    const bool ovl_gate = OverlapGate && mega_want_ovl_gate(xs, position, is_local);
+
+    auto run_gate_tiles = [&](int start_tile, int stride_blks) {
+        constexpr int k_blocks = width / 32; // 72
+        constexpr int gate_tiles = q_width / 16; // 192
+        const int r_row = lane >> 1;
+        const int hq = lane & 1;
+        const Q8Tile16 * __restrict__ gw = qd->gate_w;
+        const InklingQ8Act * __restrict__ xq = xs->input_q8[0];
+        int pb = 0;
+        #pragma nounroll
+        for (int m_tile = start_tile; m_tile < gate_tiles; m_tile += stride_blks, pb ^= 1) {
+            float sum = dot_q8_tile16_range_pipelined<8, k_blocks, NtDense>(
+                gw + size_t(m_tile) * k_blocks, xq, k_blocks, wave_id, lane, r_row, hq);
+            sum = wave_xor1_add_dec(sum);
+            if (hq == 0) smem.qkv.partials[pb][wave_id][r_row] = sum;
+            lds_sync();
+            if (wave_id == 0 && hq == 0) {
+                const float acc = ((smem.qkv.partials[pb][0][r_row] + smem.qkv.partials[pb][1][r_row])
+                                 + (smem.qkv.partials[pb][2][r_row] + smem.qkv.partials[pb][3][r_row]))
+                                + ((smem.qkv.partials[pb][4][r_row] + smem.qkv.partials[pb][5][r_row])
+                                 + (smem.qkv.partials[pb][6][r_row] + smem.qkv.partials[pb][7][r_row]));
+                xs->gate[(m_tile << 4) + r_row] = acc * gate_rms;
+            }
+        }
+    };
+    auto fuse_gate_12blk = [&]() -> bool {
+        if (bid < 12) {
+            constexpr float log2e = 1.4426950408889634f;
+            const int kb = bid * 8 + wave_id;
+            const int idx = kb * 32 + lane;
+            const float av = inkling_gload(&xs->attention[idx]);
+            const float gv = inkling_gload(&xs->gate[idx]);
+            const float out_v = av / (1.0f + exp2f(-gv * log2e));
+            inkling_quantize_wave_q8(out_v, qd->out_q8[kb], lane);
+        }
+        return inkling_prod_cons_barrier<true>(&xs->attn_bar[32], 12u, bid < 12, next_attn_gen);
+    };
 
     // Ultra-fast 24-block (1 block per Q-head), ZERO-partial, ZERO-merge short-context Q8+Q4 path (local + global)!
-    if (count_toks <= 128 && s_chk <= 16) {
+    if (ShortOnly || (count_toks <= 128 && s_chk <= 16)) {
         bool wrote_attn = false;
         if (bid < q_heads) {
+#if defined(__HIP_DEVICE_COMPILE__)
+            if (ovl_gate) __builtin_amdgcn_s_setprio(3);
+#endif
             const int head = bid;
             const int kv_head = readfirst_dec_i(bid / 3);
             const int g = readfirst_dec_i(bid - kv_head * 3);
@@ -2891,7 +3011,7 @@ __device__ __forceinline__ bool mega_local_attn_stage_168(
                 smem.att1.s_norm[wave_id] = norm;
             }
             const int col = wave_id * 32 + lane;
-            const float gate_v = (wave_id < 4) ? qd->gate[head * dim + col] : 0.0f;
+            const float gate_v = (!ovl_gate && wave_id < 4) ? qd->gate[head * dim + col] : 0.0f;
             lds_sync();
             if (wave_id < 4) {
                 float f_max = 0.0f;
@@ -2908,12 +3028,26 @@ __device__ __forceinline__ bool mega_local_attn_stage_168(
                         f_total = fmaf(smem.att1.s_norm[s], w, f_total);
                     }
                 }
-                const float out_v = f_val / (f_total * (1.0f + exp2f(-gate_v * 1.4426950408889634f)));
-                inkling_quantize_wave_q8(out_v, qd->out_q8[head * 4 + wave_id], lane);
+                if (ovl_gate) {
+                    xs->attention[head * dim + col] = f_val / f_total;
+                } else {
+                    const float out_v = f_val / (f_total * (1.0f + exp2f(-gate_v * 1.4426950408889634f)));
+                    inkling_quantize_wave_q8(out_v, qd->out_q8[head * 4 + wave_id], lane);
+                }
             }
             wrote_attn = true;
+#if defined(__HIP_DEVICE_COMPILE__)
+            if (ovl_gate) __builtin_amdgcn_s_setprio(0);
+#endif
+        } else if (ovl_gate) {
+            run_gate_tiles(bid - q_heads, GridN - q_heads);
         }
-        if (!inkling_prod_cons_barrier<true>(&xs->attn_bar[32], uint32_t(q_heads), wrote_attn, next_attn_gen)) return false;
+        if (ovl_gate) {
+            if (!inkling_grid_barrier(&xs->mega_bar[0], &xs->mega_bar[32], uint32_t(GridN))) return false;
+            if (!fuse_gate_12blk()) return false;
+        } else {
+            if (!inkling_prod_cons_barrier<true>(&xs->attn_bar[32], uint32_t(q_heads), wrote_attn, next_attn_gen)) return false;
+        }
         // Deferred race-free K/V conv history update hidden behind W_o on idle blocks 144..151!
         if (bid >= fused_row_tiles && bid < fused_row_tiles + kv_heads && wave_id < 2) {
             const int c4 = (bid - fused_row_tiles) * 32 + lane;
@@ -2927,18 +3061,28 @@ __device__ __forceinline__ bool mega_local_attn_stage_168(
         xray_mark(xs, xr, 4);
         return true;
     }
+    if constexpr (ShortOnly) {
+        return true;
+    } else {
 
+    // Keep active_chunks <= 8 at P=256 (chunk_sz=64 -> 5 chunks) and P=512 (chunk_sz=128 -> 5 chunks) for fast 1-pass merge!
+    const int def_long = (count_toks <= 256) ? 32 : ((count_toks <= 512) ? 64 : 128);
     const int chunk_sz = readfirst_dec_i(
         is_q4
-            ? ((count_toks <= 128) ? 128 : ((count_toks <= 256) ? 32 : 128))
+            ? ((count_toks <= 128) ? 128 : def_long)
             : ((count_toks <= 128) ? (s_chk ? s_chk : 128)
                 : ((count_toks <= 256) ? (s_chk > 32 ? s_chk : 32)
-                : (l_chk ? l_chk : 128))));
+                : (l_chk ? l_chk : def_long))));
     const int base = readfirst_dec_i(first_raw & ~(chunk_sz - 1));
     const int active_chunks = readfirst_dec_i((position - base + chunk_sz) / chunk_sz);
+    const int attn_blks = readfirst_dec_i(active_chunks * kv_heads);
+    const int gate_blks = readfirst_dec_i(GridN - attn_blks);
     bool wrote_attn = false;
 
-    if (bid < active_chunks * kv_heads) {
+    if (bid < attn_blks) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        if (ovl_gate) __builtin_amdgcn_s_setprio(3);
+#endif
         const int kv_head = readfirst_dec_i(bid & 7);
         const int chunk = readfirst_dec_i(bid >> 3);
         const int start = readfirst_dec_i(max(first_raw, base + chunk * chunk_sz));
@@ -2991,7 +3135,7 @@ __device__ __forceinline__ bool mega_local_attn_stage_168(
                 readfirst_dec_f(smem.prep.q_sc[2])
             };
             if (is_q4) {
-                attend_stripe_3head_q4<true, 8, false, false>(q_i8, q_sc_attn, smem.prep.q_i8, nullptr, nullptr,
+                attend_stripe_3head_q4<true, 8, NtKv, false>(q_i8, q_sc_attn, smem.prep.q_i8, nullptr, nullptr,
                     smem.prep.qh0, smem.prep.qh1, smem.prep.rval,
                     qd->bias, sink_val, slot, position, kv_head, lane,
                     start, end, wave_id, smem.prep.k_cur, smem.prep.v_cur, sums, max_score, norm, is_cur_chunk);
@@ -3040,8 +3184,12 @@ __device__ __forceinline__ bool mega_local_attn_stage_168(
                 const float f_val = (maximum > -INFINITY) ? (value * exp2f(maximum - f_max)) : 0.0f;
                 const float f_total = exp2f(-f_max) + ((maximum > -INFINITY) ? (total * exp2f(maximum - f_max)) : 0.0f);
                 const int offset = head * dim + col;
-                const float out_v = f_val / (f_total * (1.0f + exp2f(-qd->gate[offset] * 1.4426950408889634f)));
-                inkling_quantize_wave_q8(out_v, qd->out_q8[head * 4 + sub4], lane);
+                if (ovl_gate) {
+                    xs->attention[offset] = f_val / f_total;
+                } else {
+                    const float out_v = f_val / (f_total * (1.0f + exp2f(-qd->gate[offset] * 1.4426950408889634f)));
+                    inkling_quantize_wave_q8(out_v, qd->out_q8[head * 4 + sub4], lane);
+                }
             } else {
                 float * dst = qd->partial + (size_t(chunk) * q_heads + head) * partial_width;
                 dst[col] = value;
@@ -3136,17 +3284,36 @@ __device__ __forceinline__ bool mega_local_attn_stage_168(
                     }
                 }
                 const int offset = head * dim + col;
-                const float out_v = f_val / (f_total * (1.0f + exp2f(-qd->gate[offset] * 1.4426950408889634f)));
-                inkling_quantize_wave_q8(out_v, qd->out_q8[head * 4 + sub4], lane);
+                if (ovl_gate) {
+                    xs->attention[offset] = f_val / f_total;
+                } else {
+                    const float out_v = f_val / (f_total * (1.0f + exp2f(-qd->gate[offset] * 1.4426950408889634f)));
+                    inkling_quantize_wave_q8(out_v, qd->out_q8[head * 4 + sub4], lane);
+                }
             };
             finish_head(wave_id >> 2, wave_id & 3);
             if (wave_id < 4) finish_head(2, wave_id);
         }
+#if defined(__HIP_DEVICE_COMPILE__)
+        if (ovl_gate) __builtin_amdgcn_s_setprio(0);
+#endif
+    } else if (ovl_gate && gate_blks >= 16) {
+        run_gate_tiles(bid - attn_blks, gate_blks);
     }
 
-    if (!inkling_prod_cons_barrier<true>(&xs->attn_bar[32], uint32_t(kv_heads), wrote_attn, next_attn_gen)) return false;
+    if (ovl_gate) {
+        if (!inkling_grid_barrier(&xs->mega_bar[0], &xs->mega_bar[32], uint32_t(GridN))) return false;
+        if (gate_blks < 16) {
+            run_gate_tiles(bid, GridN);
+            if (!inkling_grid_barrier(&xs->mega_bar[0], &xs->mega_bar[32], uint32_t(GridN))) return false;
+        }
+        if (!fuse_gate_12blk()) return false;
+    } else {
+        if (!inkling_prod_cons_barrier<true>(&xs->attn_bar[32], uint32_t(kv_heads), wrote_attn, next_attn_gen)) return false;
+    }
     xray_mark(xs, xr, 4);
     return true;
+    }
 }
 
 struct MegaRunArgs {
@@ -3164,7 +3331,7 @@ __device__ __forceinline__ int mega_arg_i32(const volatile MegaRunArgs & a, int 
     return readfirst_dec_i(p[field]);
 }
 
-template<class GateQuant, bool NtMoe = true, bool NtWo = true, bool NtDense = true, bool NtKv = false, class DownQuant = GateQuant>
+template<class GateQuant, bool NtMoe = true, bool NtWo = true, bool NtDense = true, bool NtKv = false, class DownQuant = GateQuant, bool ShortOnly = false, int GridN = mega_run_grid>
 __global__ __launch_bounds__(256, 4) void mega_local_run_plain_decode(
         const FusedQkvDesc * __restrict__ qkv_tab,
         const FusedTailDesc * __restrict__ tail_tab,
@@ -3172,20 +3339,27 @@ __global__ __launch_bounds__(256, 4) void mega_local_run_plain_decode(
         InputStep step,
         const Step * __restrict__ host_step_src,
         float * __restrict__ aux_out) {
-    alignas(16) __shared__ MegaLocalRunShared smem;
+    alignas(16) __shared__ MegaLocalRunShared<ShortOnly> smem;
     __shared__ float s_res_out[16];
     __shared__ float s_res_next[16];
     __shared__ float s_res0[16];
     __shared__ int s_experts[fused_routes];
     __shared__ float s_coeffs[fused_routes];
+    __shared__ float s_ue4m3_lut[128];
     __shared__ MegaRunArgs s_args;
 
     if ((count & (1 << 24)) != 0) {
         const int bid0 = readfirst_dec_i(int(blockIdx.x));
         Scratch * __restrict__ s0 = tail_tab[il_start].scratch;
-        if (!mega_embed_stage_168<mega_run_grid>(s0, bid0, step, host_step_src, smem, 1)) return;
+        const bool xr0 = (bid0 == 0) && (threadIdx.x == 0) && ((s0->xray_flags & 1u) != 0u);
+        const uint64_t et0 = xr0 ? inkling_realtime() : 0ull;
+        if (!mega_embed_stage_168<GridN, ShortOnly>(s0, bid0, step, host_step_src, smem, 1)) return;
+        if (xr0) s0->xray_ticks[30] += (inkling_realtime() - et0);
     }
 
+    if constexpr (std::is_same_v<GateQuant, MegaNVFP4Tile16> || std::is_same_v<DownQuant, MegaNVFP4Tile16>) {
+        if (threadIdx.x < 128) s_ue4m3_lut[threadIdx.x] = mega_ue4m3_to_f32(uint32_t(threadIdx.x));
+    }
     if (threadIdx.x == 0) {
         s_args.lead_tail_il = lead_tail_il;
         s_args.il_start = il_start;
@@ -3215,20 +3389,21 @@ __global__ __launch_bounds__(256, 4) void mega_local_run_plain_decode(
             }
             lds_sync();
             if (readfirst_dec_i(d->next_mode) >= 0) {
-                if (!fused_next_read_coop144<-1, mega_run_grid>(xs, d->next_read, s_res_out, bid, smem.ft, 8, idx + 1 < mega_arg_i32(s_args, 4))) return;
+                if (!fused_next_read_coop144<-1, GridN>(xs, d->next_read, s_res_out, bid, smem.ft, 8, idx + 1 < mega_arg_i32(s_args, 4))) return;
             }
             xray_mark(xs, xr, 12);
             continue;
         }
         if (idx >= 0) {
             uint32_t next_attn_gen = 0u;
+            float gate_rms = 1.0f;
             {
                 const int bid = mega_stage_s(readfirst_dec_i(int(blockIdx.x)), 10);
                 const int il_s = mega_stage_s(il, 20);
                 const FusedQkvDesc * __restrict__ qd = qkv_tab + il_s;
                 Scratch * __restrict__ xs = tail_tab[il_s].scratch;
                 const bool xr = (bid == 0) && (threadIdx.x == 0) && ((xs->xray_flags & 1u) != 0u);
-                if (!mega_qkv_stage_168<NtDense, true, mega_run_grid>(qd, xs, bid, smem, 2, xr, &next_attn_gen, idx > mega_arg_i32(s_args, 5))) return;
+                if (!mega_qkv_stage_168<NtDense, true, GridN, ShortOnly, true>(qd, xs, bid, smem, 2, xr, &next_attn_gen, idx > mega_arg_i32(s_args, 5), &gate_rms, mega_arg_i32(s_args, 3))) return;
             }
             {
                 const int bid = mega_stage_s(readfirst_dec_i(int(blockIdx.x)), 11);
@@ -3237,7 +3412,7 @@ __global__ __launch_bounds__(256, 4) void mega_local_run_plain_decode(
                 Scratch * __restrict__ xs = tail_tab[il_s].scratch;
                 const bool xr = (bid == 0) && (threadIdx.x == 0) && ((xs->xray_flags & 1u) != 0u);
                 const InputStep pos_step{{0, mega_arg_i32(s_args, 3)}, nullptr};
-                if (!mega_local_attn_stage_168<NtKv>(qd, xs, pos_step, bid, smem, 3, xr, mega_arg_i32(s_args, 2), next_attn_gen)) return;
+                if (!mega_local_attn_stage_168<NtKv, ShortOnly, GridN, NtDense, true>(qd, xs, pos_step, bid, smem, 3, xr, mega_arg_i32(s_args, 2), next_attn_gen, gate_rms)) return;
             }
         }
         {
@@ -3257,7 +3432,7 @@ __global__ __launch_bounds__(256, 4) void mega_local_run_plain_decode(
             const FusedTailDesc * __restrict__ d = tail_tab + il_s;
             Scratch * __restrict__ xs = d->scratch;
             const bool xr = (bid == 0) && (threadIdx.x == 0) && ((xs->xray_flags & 1u) != 0u);
-            if (!fused_ffn_read_router_stage<mega_run_grid>(d, bid, smem.ft, s_res_next, s_res0, s_experts, s_coeffs, 5, xr)) return;
+            if (!fused_ffn_read_router_stage<GridN>(d, bid, smem.ft, s_res_next, s_res0, s_experts, s_coeffs, 5, xr)) return;
         }
         {
             const int bid = mega_stage_s(readfirst_dec_i(int(blockIdx.x)), 14);
@@ -3265,7 +3440,7 @@ __global__ __launch_bounds__(256, 4) void mega_local_run_plain_decode(
             const FusedTailDesc * __restrict__ d = tail_tab + il_s;
             Scratch * __restrict__ xs = d->scratch;
             const bool xr = (bid == 0) && (threadIdx.x == 0) && ((xs->xray_flags & 1u) != 0u);
-            if (!fused_gate_up_stage<GateQuant, NtMoe, false, true, mega_run_grid>(d, bid, smem.ft, s_experts, 6, xr, 9)) return;
+            if (!fused_gate_up_stage<GateQuant, NtMoe, false, true, GridN>(d, bid, smem.ft, s_experts, s_ue4m3_lut, 6, xr, 9)) return;
         }
         {
             const int bid = mega_stage_s(readfirst_dec_i(int(blockIdx.x)), 15);
@@ -3274,7 +3449,7 @@ __global__ __launch_bounds__(256, 4) void mega_local_run_plain_decode(
             Scratch * __restrict__ xs = d->scratch;
             const bool xr = (bid == 0) && (threadIdx.x == 0) && ((xs->xray_flags & 1u) != 0u);
             const InputStep pos_step{{0, mega_arg_i32(s_args, 3)}, nullptr};
-            fused_down_stage<DownQuant, true, NtMoe>(d, pos_step, bid, smem.ft, s_experts, s_coeffs, s_res_out, 7);
+            fused_down_stage<DownQuant, true, NtMoe>(d, pos_step, bid, smem.ft, s_experts, s_coeffs, s_ue4m3_lut, s_res_out, 7);
             const int rc = mega_arg_i32(s_args, 4);
             float * __restrict__ aux_p = static_cast<float * const volatile &>(s_args.aux_out);
             if (bid < fused_row_tiles && aux_p && ((rc == 18) ? (il_s == 4) : (idx == rc - 1))) {
@@ -3290,28 +3465,32 @@ __global__ __launch_bounds__(256, 4) void mega_local_run_plain_decode(
             Scratch * __restrict__ xs = d->scratch;
             const bool xr = (bid == 0) && (threadIdx.x == 0) && ((xs->xray_flags & 1u) != 0u);
             if (readfirst_dec_i(d->next_mode) >= 0) {
-                if (!fused_next_read_coop144<-1, mega_run_grid>(xs, d->next_read, s_res_out, bid, smem.ft, 8, idx + 1 < mega_arg_i32(s_args, 4))) return;
+                if (!fused_next_read_coop144<-1, GridN>(xs, d->next_read, s_res_out, bid, smem.ft, 8, idx + 1 < mega_arg_i32(s_args, 4))) return;
             }
             xray_mark(xs, xr, 12);
         }
     }
 }
 
-template<class GateQuant, bool NtMoe = true, bool NtWo = true, bool NtDense = true, bool NtKv = false, class DownQuant = GateQuant>
+template<class GateQuant, bool NtMoe = true, bool NtWo = true, bool NtDense = true, bool NtKv = false, class DownQuant = GateQuant, bool ShortOnly = false, int GridN = mega_run_grid>
 __global__ __launch_bounds__(256, 4) void mega_local_run_loop_decode(
         const FusedQkvDesc * __restrict__ qkv_tab,
         const FusedTailDesc * __restrict__ tail_tab,
         int lead_tail_il, int il_start, int count,
         InputStep step,
         float * __restrict__ aux_out) {
-    alignas(16) __shared__ MegaLocalRunShared smem;
+    alignas(16) __shared__ MegaLocalRunShared<ShortOnly> smem;
     __shared__ float s_res_out[16];
     __shared__ float s_res_next[16];
     __shared__ float s_res0[16];
     __shared__ int s_experts[fused_routes];
     __shared__ float s_coeffs[fused_routes];
+    __shared__ float s_ue4m3_lut[128];
     __shared__ MegaRunArgs s_args;
 
+    if constexpr (std::is_same_v<GateQuant, MegaNVFP4Tile16> || std::is_same_v<DownQuant, MegaNVFP4Tile16>) {
+        if (threadIdx.x < 128) s_ue4m3_lut[threadIdx.x] = mega_ue4m3_to_f32(uint32_t(threadIdx.x));
+    }
     if (threadIdx.x == 0) {
         const bool fl = ((count & (1 << 24)) != 0);
         s_args.lead_tail_il = lead_tail_il;
@@ -3338,7 +3517,7 @@ __global__ __launch_bounds__(256, 4) void mega_local_run_loop_decode(
             Scratch * __restrict__ xs = tail_tab[24].scratch;
             const bool xr = (bid == 0) && (threadIdx.x == 0) && ((xs->xray_flags & 1u) != 0u);
             const uint64_t t0 = xr ? inkling_realtime() : 0ull;
-            if (!mega_prepare_pass_core_168<mega_run_grid>(xs, bid, smem, 1, idx == 13)) return;
+            if (!mega_prepare_pass_core_168<GridN, ShortOnly>(xs, bid, smem, 1, idx == 13)) return;
             if (bid < fused_row_tiles && int(threadIdx.x) < 16) {
                 s_res_out[int(threadIdx.x)] = xs->residual[0][bid * 16 + int(threadIdx.x)];
             }
@@ -3347,13 +3526,14 @@ __global__ __launch_bounds__(256, 4) void mega_local_run_loop_decode(
         } else {
             if (idx >= 0) {
                 uint32_t next_attn_gen = 0u;
+                float gate_rms = 1.0f;
                 {
                     const int bid = mega_stage_s(readfirst_dec_i(int(blockIdx.x)), 10);
                     const int il_s = mega_stage_s(il, 20);
                     const FusedQkvDesc * __restrict__ qd = qkv_tab + il_s;
                     Scratch * __restrict__ xs = tail_tab[il_s].scratch;
                     const bool xr = (bid == 0) && (threadIdx.x == 0) && ((xs->xray_flags & 1u) != 0u);
-                    if (!mega_qkv_stage_168<NtDense, true, mega_run_grid>(qd, xs, bid, smem, 2, xr, &next_attn_gen, idx > mega_arg_i32(s_args, 5))) return;
+                    if (!mega_qkv_stage_168<NtDense, true, GridN, ShortOnly, true>(qd, xs, bid, smem, 2, xr, &next_attn_gen, idx > mega_arg_i32(s_args, 5), &gate_rms, mega_arg_i32(s_args, 3))) return;
                 }
                 {
                     const int bid = mega_stage_s(readfirst_dec_i(int(blockIdx.x)), 11);
@@ -3362,7 +3542,7 @@ __global__ __launch_bounds__(256, 4) void mega_local_run_loop_decode(
                     Scratch * __restrict__ xs = tail_tab[il_s].scratch;
                     const bool xr = (bid == 0) && (threadIdx.x == 0) && ((xs->xray_flags & 1u) != 0u);
                     const InputStep pos_step{{0, mega_arg_i32(s_args, 3)}, nullptr};
-                    if (!mega_local_attn_stage_168<NtKv>(qd, xs, pos_step, bid, smem, 3, xr, mega_arg_i32(s_args, 2), next_attn_gen)) return;
+                    if (!mega_local_attn_stage_168<NtKv, ShortOnly, GridN, NtDense, true>(qd, xs, pos_step, bid, smem, 3, xr, mega_arg_i32(s_args, 2), next_attn_gen, gate_rms)) return;
                 }
             }
             {
@@ -3382,7 +3562,7 @@ __global__ __launch_bounds__(256, 4) void mega_local_run_loop_decode(
                 const FusedTailDesc * __restrict__ d = tail_tab + il_s;
                 Scratch * __restrict__ xs = d->scratch;
                 const bool xr = (bid == 0) && (threadIdx.x == 0) && ((xs->xray_flags & 1u) != 0u);
-                if (!fused_loop_ffn_ctrl_router_stage<mega_run_grid>(d, bid, smem.ft, s_res_next, s_res0, s_experts, s_coeffs, 5, xr)) return;
+                if (!fused_loop_ffn_ctrl_router_stage<GridN>(d, bid, smem.ft, s_res_next, s_res0, s_experts, s_coeffs, 5, xr)) return;
             }
             {
                 const int bid = mega_stage_s(readfirst_dec_i(int(blockIdx.x)), 14);
@@ -3390,7 +3570,7 @@ __global__ __launch_bounds__(256, 4) void mega_local_run_loop_decode(
                 const FusedTailDesc * __restrict__ d = tail_tab + il_s;
                 Scratch * __restrict__ xs = d->scratch;
                 const bool xr = (bid == 0) && (threadIdx.x == 0) && ((xs->xray_flags & 1u) != 0u);
-                if (!fused_gate_up_stage<GateQuant, NtMoe, false, true, mega_run_grid>(d, bid, smem.ft, s_experts, 6, xr, 18)) return;
+                if (!fused_gate_up_stage<GateQuant, NtMoe, false, true, GridN>(d, bid, smem.ft, s_experts, s_ue4m3_lut, 6, xr, 18)) return;
             }
             {
                 const int bid = mega_stage_s(readfirst_dec_i(int(blockIdx.x)), 15);
@@ -3399,7 +3579,7 @@ __global__ __launch_bounds__(256, 4) void mega_local_run_loop_decode(
                 Scratch * __restrict__ xs = d->scratch;
                 const bool xr = (bid == 0) && (threadIdx.x == 0) && ((xs->xray_flags & 1u) != 0u);
                 const InputStep pos_step{{0, mega_arg_i32(s_args, 3)}, nullptr};
-                fused_down_stage<DownQuant, true, NtMoe>(d, pos_step, bid, smem.ft, s_experts, s_coeffs, s_res_out, 7);
+                fused_down_stage<DownQuant, true, NtMoe>(d, pos_step, bid, smem.ft, s_experts, s_coeffs, s_ue4m3_lut, s_res_out, 7);
                 float * __restrict__ aux_p = static_cast<float * const volatile &>(s_args.aux_out);
                 if (bid < fused_row_tiles && aux_p) {
                     const int tid_a = int(threadIdx.x);
@@ -3423,9 +3603,12 @@ __global__ __launch_bounds__(256, 4) void mega_local_run_loop_decode(
                 : (tail_tab + il_s);
             Scratch * __restrict__ xs = d->scratch;
             const bool xr = (!is_prep) && (bid == 0) && (threadIdx.x == 0) && ((xs->xray_flags & 1u) != 0u);
+            const bool xr_p = is_prep && (bid == 0) && (threadIdx.x == 0) && ((xs->xray_flags & 1u) != 0u);
+            const uint64_t pt0 = xr_p ? inkling_realtime() : 0ull;
             if (is_prep || readfirst_dec_i(d->next_mode) >= 2) {
-                if (!fused_next_loop_attn_ctrl_stage<-1, mega_run_grid>(d, s_res_out, bid, smem.ft, 8, xr, idx + 1 < mega_arg_i32(s_args, 4))) return;
+                if (!fused_next_loop_attn_ctrl_stage<-1, GridN>(d, s_res_out, bid, smem.ft, 8, xr, idx + 1 < mega_arg_i32(s_args, 4))) return;
             }
+            if (xr_p) xs->xray_ticks[33] += (inkling_realtime() - pt0);
         }
     }
 }

@@ -78,6 +78,8 @@ INKLING_DECODE_EXPORT int inkling_session_reset(inkling_session * session);
 INKLING_DECODE_EXPORT int inkling_session_destroy(inkling_session * session);
 INKLING_DECODE_EXPORT int inkling_session_enable_graph(inkling_session * session, int enabled);
 INKLING_DECODE_EXPORT int inkling_session_enable_prefill_matrix(inkling_session * session, int enabled);
+INKLING_DECODE_EXPORT int inkling_session_get_head_shadow(const inkling_session * session,
+    const void ** out_ptr, int32_t * out_bits);
 
 // Save overwritten state for up to four tentative tokens. Settle with the
 // accepted prefix size; rejected tokens are restored in reverse order.

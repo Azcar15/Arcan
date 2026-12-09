@@ -4986,31 +4986,25 @@ __global__ __launch_bounds__(256, N_TILE == 192 ? 4 : 8) void expert_wmma_repack
     const int raw_r0 = (tok_g < tile_count) ? s_idx[tok_g] : -1;
     const int raw_r1 = (NN > 1 && 64 + tok_g < tile_count) ? s_idx[64 + tok_g] : -1;
     const int raw_r2 = (NN > 2 && 128 + tok_g < tile_count) ? s_idx[128 + tok_g] : -1;
-    const int safe_r0 = (raw_r0 >= 0) ? raw_r0 : 0;
-    const int safe_r1 = (raw_r1 >= 0) ? raw_r1 : 0;
-    const int safe_r2 = (raw_r2 >= 0) ? raw_r2 : 0;
-    const _Float16 * const a_ptr0 = input_f16 + size_t(safe_r0) * cols + c8 * 8;
-    const _Float16 * const a_ptr1 = input_f16 + size_t(safe_r1) * cols + c8 * 8;
-    const _Float16 * const a_ptr2 = input_f16 + size_t(safe_r2) * cols + c8 * 8;
-    const bool valid_r0 = (raw_r0 >= 0);
-    const bool valid_r1 = (raw_r1 >= 0);
-    const bool valid_r2 = (raw_r2 >= 0);
+    const uint32_t a_off0 = (uint32_t(raw_r0 >= 0 ? raw_r0 : 0) * uint32_t(cols) + uint32_t(c8 * 8)) * 2u;
+    const uint32_t a_off1 = (uint32_t(raw_r1 >= 0 ? raw_r1 : 0) * uint32_t(cols) + uint32_t(c8 * 8)) * 2u;
+    const uint32_t a_off2 = (uint32_t(raw_r2 >= 0 ? raw_r2 : 0) * uint32_t(cols) + uint32_t(c8 * 8)) * 2u;
     const bool has_half1 = (NN > 1) && (tile_count > 64);
     const bool has_half2 = (NN > 2) && (tile_count > 128);
     lds_sync();
 
     const int a_col0 = (c8 ^ ((tok_g >> 1) & 3)) * 8;
     auto load_a = [&](int kb, uint4 & x0, uint4 & x1, uint4 & x2) {
-        const size_t k_off = size_t(kb) * 32;
-        x0 = valid_r0 ? *reinterpret_cast<const uint4 *>(a_ptr0 + k_off) : uint4{0u, 0u, 0u, 0u};
+        const char * const base = reinterpret_cast<const char *>(input_f16 + size_t(kb) * 32);
+        x0 = *reinterpret_cast<const uint4 *>(base + a_off0);
         if constexpr (NN > 1) {
             if (has_half1) {
-                x1 = valid_r1 ? *reinterpret_cast<const uint4 *>(a_ptr1 + k_off) : uint4{0u, 0u, 0u, 0u};
+                x1 = *reinterpret_cast<const uint4 *>(base + a_off1);
             }
         }
         if constexpr (NN > 2) {
             if (has_half2) {
-                x2 = valid_r2 ? *reinterpret_cast<const uint4 *>(a_ptr2 + k_off) : uint4{0u, 0u, 0u, 0u};
+                x2 = *reinterpret_cast<const uint4 *>(base + a_off2);
             }
         }
     };

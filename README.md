@@ -4,13 +4,13 @@
 
 **Arcan** is a custom native **AMD HIP (RDNA3 / `gfx1100`)** inference engine written from scratch in HIP C++ for the **`Inkling-2-Mini`** (`inkling2_loop`) model family, engineered to push memory-bandwidth, tensor utilization, and lossless speculative decoding near hardware limits on consumer RDNA3 GPUs (**AMD Radeon RX 7900 XT 20 GB VRAM**, Windows 11 + ROCm 6.2).
 
-- **269–286 tok/s (`1.76–1.83×`**, up to **`388–414 tok/s`** peak buckets) **100% lossless speculative decoding (DFlash2 MTP + SAM-inspired suffix matcher)** on creative C++20 code (`T=0.0` greedy & exact Leviathan rejection sampling `T=0.6`: **`237–310 tok/s`**) across **all 5 quantizations** (`NVFP4-All`, `NVFP4-23`, `UD-Q4_K_M`, `NVFP4`, `IQ4_NL`)
-- **177.3 tok/s** (`5.64 ms/tok`, Direct & Graph `kv=q8`) & **175.3 tok/s** (`kv=q4` @64) **100% lossless batch-1 decode** (`NVFP4-All`, no MTP) via a 4-launch `216`-block persistent megakernel + exact 2-stage `Q4→Q8` LM Head (**`155.4 tok/s`** @4k, **`146.7 tok/s`** @32k; **`168.8 tok/s`** `UD-Q4_K_M`, **`167.9 tok/s`** `IQ4_NL`)
-- **120.4–121.0 tok/s** (`kv=q4`) / **102.8–103.2 tok/s** (`kv=q8`) at `128k` & **101.1–101.3 tok/s** (`9.87–9.89 ms/tok`) at **`256k` 100% resident** in 20 GB VRAM (`3,052 MiB` free, full dense exact attention); **`NVFP4-23`** (`100.6–100.9 tok/s`) & **`UD-Q4_K_M`** (`100.1–100.3 tok/s`) also clear `100+ tok/s` at `256k`
-- **Lossless DFlash2 MTP up to `256k` resident:** **`175.4 tok/s`** (`1.47×`, `q4`) / **`155.3 tok/s`** (`1.52×`, `q8`) at `128k`, and **`126.6 tok/s`** at **`256k` resident** (`2,453 MiB` free VRAM)
-- **104.5 tok/s (`9.57 ms/tok`) at `512k` 100% resident with ZERO weight offloading** & **`124.8 tok/s` at `256k` (`+25%` faster, `2.13×` smaller KV)** using **Hybrid Diagonal PHOTON (`B=4`, `5,23`)** full-context KV compression — **`35/35` (`100%`) strict 5-NIAH exact match (`4k → 512k`)**, **`+0.036` (`0.48%`) PPL**, `2.06 GiB` KV (`2.96 GiB` free VRAM on 20 GB), **no sparse/eviction attention** ([deep dive](docs/HYBRID_DIAGONAL_PHOTON.md))
-- **76.5 tok/s** at **`512k` resident** *(exact uncompressed KV4, `1,211 MiB` free on 20 GB w/ `INKLING_HOST_EMBED=1`)* & **48.9 tok/s** at **`1M`** *(experimental KV4 scan, `85.8%` of raw VRAM ceiling)*
-- **6,627 tok/s** WMMA prefill at `4k` (`5,785 tok/s` at `32k`, `5,087 tok/s` at `64k`, `2,233 tok/s` GPU at `128k`, `1,031 tok/s` GPU at `256k`)
+- **Up to `410–425 tok/s` (`2.33×`)** on Python code & **`270–295 tok/s`** on C++20 code (**`256–265 tok/s`** at `T=0.6` exact sampling) via **100% lossless speculative decoding (DFlash2 MTP + parallel GPU UBTree + SAM)**, including native UBTree support for `T > 0` with repeat/presence/frequency penalties and WDDM-safe `auto` quantization (`0 TDR` through `60k+` on both `kv=q4` & `kv=q8`)
+- **`186.2 tok/s`** (`5.37 ms/tok`, `P=16`, `kv=q4` & `kv=q8`) **100% lossless batch-1 decode** (`NVFP4-All`, no MTP) via a 4-launch `216`-block persistent megakernel (`V=94..95, 16w/SIMD`) + exact 2-stage **`Q2→Q8` LM Head** (`0.207 ms`) + auto-`OVERLAP_GATE` + `WO=36` MALL tuning (**`176.3 t/s`** @512, **`158.9 t/s`** @4k, **`149.6–156.0 t/s`** @32k)
+- **`140.2 tok/s`** (`q4`) / **`127.9 tok/s`** (`q8`) at `64k`, **`126.4 tok/s`** (`q4`) / **`106.5 tok/s`** (`q8`) at `128k`, & **`105.05 tok/s`** at **`256k` 100% resident** in 20 GB VRAM (full dense exact attention, zero offloading)
+- **Lossless DFlash2 MTP across long context:** **`176.2 tok/s`** (`1.21×`, `q4`) / **`160.7 tok/s`** (`1.17×`, `q8`) at `60k`, **`175.4 tok/s`** (`q4`) / **`155.3 tok/s`** (`q8`) at `128k`, and **`126.6 tok/s`** at **`256k` resident** (`v0.32` baseline)
+- **`76.5 tok/s`** at **`512k` resident** *(exact uncompressed KV4, `1,211 MiB` free on 20 GB w/ `INKLING_HOST_EMBED=1`)* & **`48.9 tok/s`** at **`1M`** *(experimental KV4 scan, `85.8%` of raw VRAM ceiling)*
+- **Experimental PHOTON KV compression (temporarily disabled):** prototype `B=4/8` KV compression kernels remain in the codebase strictly as an **experimental format** (`INKLING_PHOTON_EXPERIMENTAL=1`) and are **temporarily disabled** due to **very high quality loss** ([status note](docs/HYBRID_DIAGONAL_PHOTON.md))
+- **`6,359 tok/s`** WMMA prefill at `4k` (`batch=2048`; `6,627 t/s` w/ `batch=4096`), **`5,618 t/s` (`q4`) / `5,666 t/s` (`q8`)** at `32k`, **`4,937 t/s`** at `64k` (`+16%` on Windows WDDM, `0 TDR`), **`2,508 t/s`** at `128k`
 - **100% standalone** — pure-Python GGUF tokenizer + multi-protocol HTTP API server (**OpenAI**, **Anthropic**, **Ollama**, **llama.cpp**), zero `llama.cpp` / `ggml` / PyTorch / rocBLAS runtime dependency
 - **Multi-quantization first-class parity** — native GPU repacking, fused decode/prefill tails, `MaxB=4` verify, and **universal hybrid INT8 WMMA verify (`B=8..64`)** for **`NVFP4`**, **`IQ4_NL`**, **`Q5_K`**, **`Q8_0`**, and mixed-quant GGUFs (`UD-Q4_K_M`)
 
@@ -20,16 +20,16 @@
 
 Arcan's inference stack is **handwritten RDNA3 HIP C++**:
 - **Native HIP runtime (`build/inkling_decode.dll`, `inkling_experts.dll`, `inkling_loop_controls.dll`, `inkling_dflash2.dll`)** calls only `amdhip64_6.dll` and custom Wave32 kernels — **no `llama.cpp`, no `ggml`, no PyTorch, no rocBLAS**, zero register spills (`Priv=0, VSp=0, SSp=0`) across all active decode, prefill, loop-control, verify, and DFlash2 kernels.
-- **Native DFlash2 + UBTree Speculative Engine (`kernels/inkling_dflash2.hip.cpp`, `kernels/inkling_verify.hip.hpp`, `scripts/dflash2_spec.py`):** custom RDNA3 block-parallel draft model (`q8`/`q4` weights, `bf16`/`q8` KV cache, `~1.9–2.1 ms/step`), on-GPU **UBTree** parallel tree builder with **Depth Calibration** (`df_ubtree_builder_kernel`, `V=71/72, Priv=0`, zero retraining), dynamic-topology tree verification (`inkling_session_verify_tree` with `uint16_t tree_mask[16]`, ancestor-indexed 4-tap `k/v/attn/ffn` ShortConvs, 100% reuse of existing captured verify HIP Graphs, and `~20 µs` KV/conv/aux compaction via `settle_tree_rows`), fused multi-token target verification (`B=4, 8, 12, 16, 24, 32, 48, 64`) with **universal hybrid Scalar + INT8 WMMA MoE verify** across all 4 tile formats (`NVFP4`, `IQ4_NL`, `Q5_K`, `Q8_0`), SAM-inspired suffix phrase extension (**SAM**), online-calibrated Bayesian block-size selector, Hybrid Deep-Chain auto-switch, automatic `direct_fallback` floor protection, and lossless tree / Leviathan verification for `T > 0`.
+- **Native DFlash2 + UBTree Speculative Engine (`kernels/inkling_dflash2.hip.cpp`, `kernels/inkling_verify.hip.hpp`, `scripts/dflash2_spec.py`):** custom RDNA3 block-parallel draft model (`q4`/`q8` weights, `q8`/`bf16` codebook, `~1.30–1.72 ms/step` tree draft with shared zero-extra-VRAM `Q2/Q4→Q8` LM head), 4-wave parallel on-GPU **UBTree** tree builder (`df_ubtree_builder_kernel`, `V=50, 16w/SIMD, Priv=0`, **`0.030 ms`** selector at `B=16`, zero retraining), dynamic-topology tree verification (`inkling_session_verify_tree` with `uint16_t tree_mask[16]`, ancestor-indexed 4-tap `k/v/attn/ffn` ShortConvs, fused `W_o + attn_post_conv`, `16w/SIMD` `verify_moe_down_hybrid<NVFP4>`, WGP-aligned `31/63` global KV splits for `B=12/16`, 100% reuse of captured verify HIP Graphs, and `~20 µs` `settle_tree_rows`), SAM-inspired suffix extension (**SAM**), KV-aware Bayesian block-size selector, Hybrid Deep-Chain auto-switch, automatic `direct_fallback` floor protection, and lossless tree / Leviathan verification for `T > 0` including ancestor-path penalties (`inkling_dflash2_prep_verify_sample_tree`).
 - **Pure-Python driver & tokenizer (`scripts/run_inkling.py`, `scripts/inkling_tokenizer.py`)** handles GGUF loading (`gguf` + `numpy`), `WeightArena` slab allocation, KV snapshot/restore, `o200k_base` / `inkling2` BPE tokenization, and the full `Inkling2` chat template (`reasoning_effort`, tool calls, system/user/assistant roles).
 - **Multi-protocol HTTP server (`scripts/arcan_server.py`)** serves OpenAI, Anthropic, Ollama, and llama.cpp clients out of the box with prefix KV caching, incremental thinking/tool-call parsing, and full sampling (`temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`).
 - **Optional reference bridge (`scripts/inkling_reference.cpp`)** is strictly optional and only needed for Vulkan logit-parity cross-checking.
 
 ### Architecture & Kernel Highlights
 - **Native RDNA3 (`gfx1100`) Wave32 WMMA FlashAttention, Prefill & Verify (`inkling_wmma.hip.hpp`, `inkling_verify.hip.hpp`):** explicit FP16 & INT8 Wave32 WMMA (`__builtin_amdgcn_wmma_f32_16x16x16_f16_w32` and `wmma_i32_16x16x16_iu8_w32`) with FP16 pre-scaled queries, full 4-block/WGP occupancy (`V=184, Priv=0`) on Q4/Q8 global prefill attention, non-temporal `load_coop_b` in `down_coop` (preventing L3 eviction of `parts_f16` and cutting `reduce_routes` 3–4×), and universal hybrid Scalar (`cnt<=4`) + INT8 WMMA (`cnt>=5`) MoE verification across `NVFP4`, `IQ4_NL`, `Q5_K`, and `Q8_0`.
-- **4-Launch Persistent `216`-Block Decode Megakernel & Multi-Quant MoE Tails (`inkling_fused_tail.hip.hpp`, `inkling_experts.hip.cpp`, `inkling_megakernel.hip.hpp`):** on-GPU repacking of dense `Q8_0`/`BF16` projections (`Q8Tile16`) and top-8 routed experts (`MegaNVFP4Tile16`, `MegaIQ4Tile16`, `MegaQ5KTile16`, `Q8Tile16`, plus mixed `Q5_K`/`Q8_0`) across all 48 layer visits (24 physical blocks with a 3-pass looped 12-layer core). Persistent `216`-block (`6 blk/WGP`, `V=101..105, Priv=0, VSp=0, SSp=0`) megakernels (`mega_local_run_plain_decode` / `mega_local_run_loop_decode`) collapse all 48 visits, 8 global layers, and 2 `prep_pass` stages into **4 total launches** (`can_mega_full` for `pos < 1008`), combining `512 B` LDS `UE4M3` LUT, `v_perm_b32(..., sel=8)` NVFP4/IQ4 unpack, `wgp_bal_bid_216` WGP-balanced bijection, `Q8×Q8 sudot4` routing, `MegaRunArgs` LDS scalar stashing (`SSp 14 → 0`), unified 2-deep FIFO prefetch, and L3-preserving non-temporal `nt_moe`/`nt_wo` loads across all formats including `Q8_0`.
-- **High-Bandwidth Paged `Q4` & `Q8` Hybrid KV Cache + Native Hybrid Diagonal PHOTON (`inkling_decode.hip.cpp`, `inkling_photon.hip.hpp`):** 40 local SWA (`window=1024`) `Q8`-quantized KV layers + 8 global paged `Q4` or `Q8` KV layers (`2,048` tokens/page, up to `512` pages = `1M` tokens). Optional **Hybrid `5,23` PHOTON (`B=4`)** keeps entry/exit global visits (`L5`, `L23`) 100% exact (`exact_slabs`) while compressing the 6 looped core global visits (`L11`, `L17`) `4:1` in an independent `far_slabs` pool (`2.29×` global KV compression, auto-detected block-diagonal `Priv=0` / `4–32 B` LDS fast path saving `32 MB` VRAM and eliminating the `pos % 4 == 3` decode spike with automatic dense fallback, load-time LoRA merge, zero sparse/eviction heuristics). Global Q4 decode attention (`attend_decode_q4_far_exactwgp`, `V=186, Priv=0`, full 4 blk/WGP) combines zero-atomic static stride on short contexts (`<=32k`) with dynamic `atomicAdd` work-stealing on long contexts (`>=64k`), eliminating WGP tail imbalance (`full - tot = 0.063 ms` at `256k`).
-- **Exact 2-Stage `Q4→Q8` LM Head, Zero-Copy Decode Loop & Hybrid Dispatch:** `lm_head_tile16_q4_rerank_argmax` (`INKLING_HEAD_Q4=1`) screens the `200,058`-vocab in 4-bit (~260 MB shadow buffer) and exact-reranks top candidates in `Q8Tile16`, cutting LM Head + argmax from **`0.633 → 0.339 ms`** (`~771 GB/s`, bit-exact argmax). Paired with 24-block 1-head zero-partial `LOCAL40` attention + non-overlapping `smem.att1` + deferred KV history updates (`144..151`), `inkling_prod_cons_barrier` + `s_sleep(0)`, direct 4-launch `fast_mega_direct` bypass of `hipGraphLaunch` for `pos < 1008` (`+4.6 tok/s`), multi-level HIP Graphs for longer contexts, Windows WDDM-safe LRU verify graph budgeting, and zero-copy `hipHostMallocMapped` step input + on-GPU argmax readout.
+- **4-Launch Persistent `216`-Block Decode Megakernel & Multi-Quant MoE Tails (`inkling_fused_tail.hip.hpp`, `inkling_experts.hip.cpp`, `inkling_megakernel.hip.hpp`):** on-GPU repacking of dense `Q8_0`/`BF16` projections (`Q8Tile16`) and top-8 routed experts (`MegaNVFP4Tile16`, `MegaIQ4Tile16`, `MegaQ5KTile16`, `Q8Tile16`, plus mixed `Q5_K`/`Q8_0`) across all 48 layer visits (24 physical blocks with a 3-pass looped 12-layer core). Persistent `216`-block (`6 blk/WGP`, `V=94..95, 16w/SIMD, Priv=0, VSp=0, SSp=0`) megakernels (`mega_local_run_plain_decode` / `mega_local_run_loop_decode`) collapse all 48 visits, 8 global layers, and 2 `prep_pass` stages into **4 total launches** (`can_mega_full` for `pos < 1008`), combining `512 B` LDS `UE4M3` LUT, `v_perm_b32(..., sel=8)` NVFP4/IQ4 unpack, `wgp_bal_bid_216` WGP-balanced bijection, `Q8×Q8 sudot4` routing, `MegaRunArgs` LDS scalar stashing (`SSp 14 → 0`), auto-`OVERLAP_GATE` (`pos <= 1024`), `buffer_gl1_inv` barriers, unified 2-deep FIFO prefetch, and MALL-tuned `WO=36` non-temporal `nt_moe`/`nt_wo` loads across all formats including `Q8_0`.
+- **High-Bandwidth Paged `Q4` & `Q8` Hybrid KV Cache (`inkling_decode.hip.cpp`):** 40 local SWA (`window=1024`) `Q8`-quantized KV layers + 8 global paged `Q4` or `Q8` KV layers (`2,048` tokens/page, up to `512` pages = `1M` tokens). Global Q4 decode attention (`attend_decode_q4_far_exactwgp`, `V=186, Priv=0`, full 4 blk/WGP) combines zero-atomic static stride on short contexts (`<=32k`) with dynamic `atomicAdd` work-stealing on long contexts (`>=64k`), eliminating WGP tail imbalance (`full - tot = 0.063 ms` at `256k`). *(An experimental PHOTON KV compression prototype also exists in `inkling_photon.hip.hpp`, but is temporarily disabled by default due to very high quality loss.)*
+- **Exact 2-Stage `Q2→Q8` LM Head, Zero-Copy Decode Loop & Hybrid Dispatch:** `INKLING_HEAD_BITS=2` (default, `144 MiB` shared shadow buffer reused by `B=1`, `Verify`, and `DFlash2` with `0 B` extra draft VRAM) screens the `200,058`-vocab in 2-bit and exact-reranks top candidates in `Q8Tile16`, cutting `B=1` LM Head + argmax from **`0.633 → 0.207 ms`** (`Verify head: 0.680 → 0.402 ms`, `DFlash2 head: 0.702 → 0.393 ms`, bit-exact argmax). Paired with 24-block 1-head zero-partial `LOCAL40` attention + non-overlapping `smem.att1` + deferred KV history updates (`144..151`), `inkling_prod_cons_barrier` + `s_sleep(0)`, direct 4-launch `fast_mega_direct` bypass of `hipGraphLaunch` for `pos < 1008`, multi-level HIP Graphs for longer contexts, Windows WDDM-safe LRU verify graph budgeting (`INKLING_VERIFY_MAX_SEGS=8`), and zero-copy `hipHostMallocMapped` step input + on-GPU argmax readout.
 
 ---
 
@@ -49,53 +49,73 @@ Arcan natively supports any **`Inkling-2-Mini` (`inkling2_loop`)** GGUF using pe
 
 ---
 
-## Benchmarks (`v0.35` & `v0.32` Reference, RX 7900 XT 20 GB VRAM, Windows 11, ROCm 6.2)
+## Benchmarks (`v0.36` & `v0.32` Reference, RX 7900 XT 20 GB VRAM, Windows 11, ROCm 6.2)
 
 - **Flagship Model:** `Inkling-2-Mini-NVFP4-All.gguf` (`14.52 GiB`, 24 physical layers × 3-pass looped core = 48 visits, 128 experts / top-8 routed, `vocab=200,058`) + official `Inkling-2-Mini-DFlash2` draft model.
-- **Validation (`v0.35`):** **`0` active register spills (`Priv=0, VSp=0, SSp=0`) across 100% of active kernels in all 4 DLLs** (decode, prefill, loop-control, verify, DFlash2, and all dense + diagonal PHOTON compressors), exact argmax parity (`64/64` Direct & Graph, `17/17` `dec64`, `9/9` `pf4k_dec8`, DFlash2 `64/64`), bit-exact prefill (`pf512` & `pf4096` `cos=1.0000000, max_abs=0.00000` across `NVFP4-All`, `UD-Q4_K_M`, and `IQ4_NL`), Hybrid Diagonal PHOTON `35/35` strict 5-NIAH (`4k→512k`, `wide/step/snapshot` `max_diff=0.00000`, `DIAG` vs `DENSE` `0.0000000` on `2,048`-tok `verify_committed` & `pf1280`/`st1280`, `32/32` exact decode tokens), `test_arcan_sampling.py` (`6/6`), and **`SYS_TDR=0`** across the entire benchmark suite.
+- **Validation (`v0.36`):** **`0` active register spills (`Priv=0, VSp=0, SSp=0`) across 100% of active kernels in all 4 DLLs** (`inkling_decode.dll`: `608` kernels, `inkling_dflash2.dll`: `153`, `inkling_experts.dll`: `216`, `inkling_loop_controls.dll`: `89`; `mega_local_run <= 95 VGPR`), 100% bit-exact `Q2→Q8` LM-head argmax parity (`384/384` + `992/992` `Q4`/`Q8`/`32k`), DFlash2 `480/480` exact greedy parity & `16/16` shadow-head verify parity, UBTree `T>0 + penalties` `max_abs_diff = 9.54e-7`, `test_arcan_sampling.py` (`6/6`), and **`SYS_TDR=0`** across the entire `Q4` & `Q8` benchmark suite through `60k–256k`.
 
-### 1. Lossless Persistent Megakernel Decode (`v0.35`, No MTP)
+### 1. Lossless Persistent Megakernel Decode (`v0.36`, `NVFP4-All`, `16 .. 256k`, No MTP)
 
-Zero lossy quantization — 100% bit-exact argmax parity against the scalar/Q8 reference (`NVFP4-All`, `UD-Q4_K_M`, `IQ4_NL`, RX 7900 XT 20 GB, Windows 11, `SYS_TDR=0`):
+100% lossless dense exact attention (`Q2→Q8` exact rerank LM Head, auto-`OVERLAP_GATE`, `WO=36` MALL tuning, `chunk_sz` fix; **RX 7900 XT 20 GB, Windows 11, `SYS_TDR=0`**):
 
-| Model & Benchmark (`v0.35`) | Mode / Context | `v0.32` Baseline | **`v0.35` Measured** | Gain vs `v0.32` | Parity |
-|---|---|---:|---:|---:|---|
-| **`NVFP4-All`** (`kv=q8`, `P=16, +64`) | Direct / Graph | `159.09 t/s` (`6.29 ms`) | **`177.28` / `177.26 t/s`** (`5.641 ms`, best `177.53`) | **`+18.2 t/s` (`+11.4%`)** | `64/64` exact argmax |
-| **`NVFP4-All`** (`kv=q4`, `P=64..128`) | 10-ns X-Ray | `157.43 t/s` (`6.352 ms`) | **`175.26 t/s`** (`5.706 ms`, GPU sum `5.529 ms`) | **`+17.8 t/s` (`+11.3%`)** | exact |
-| **`NVFP4-All`** (`kv=q4`, `P=64`) | `verify_and_bench` | `156.49 t/s` (`6.39 ms`) | **`174.19 t/s`** (`5.741 ms`, best `5.69 ms`) | **`+17.7 t/s` (`+11.3%`)** | `17/17` Direct & Graph |
-| **`NVFP4-All`** (`kv=q4`, `P=4,096`) | `verify_and_bench` | `149.69 t/s` (`6.68 ms`) | **`155.38 t/s`** (`6.436 ms`) | **`+5.7 t/s` (`+3.8%`)** | `9/9` `pf4k_dec8` |
-| **`NVFP4-All`** (`kv=q4`, `P=32,768`) | `verify_and_bench` | `141.58 t/s` (`7.06 ms`) | **`146.67 t/s`** (`6.818 ms`) | **`+5.1 t/s` (`+3.6%`)** | `pf32k_512` exact |
-| **`UD-Q4_K_M`** (`kv=q4`, `P=64`) | `verify_and_bench` | `154.36 t/s` (`6.48 ms`) | **`168.81 t/s`** (`5.924 ms`) | **`+14.5 t/s` (`+9.4%`)** | `17/17`, `9/9`, `cos=1.0` |
-| **`IQ4_NL`** (`kv=q4`, `P=64`) | `verify_and_bench` | `153.14 t/s` (`6.53 ms`) | **`167.86 t/s`** (`5.957 ms`) | **`+14.7 t/s` (`+9.6%`)** | `17/17`, `9/9`, `cos=1.0` |
+| Context (`P`) | `v0.32` `Q4` | `v0.35` `Q4` | **`v0.36` `Q4` (`ms/tok`)** | `v0.32` `Q8` | **`v0.36` `Q8` (`ms/tok`)** | Gain (`v0.32 → v0.36`, `Q4` / `Q8`) |
+|---:|---:|---:|---:|---:|---:|---:|
+| **`16`** | `158.33 t/s` | `177.3 t/s`* | **`186.17 t/s`** (`5.371 ms`) | `159.09 t/s` | **`186.24 t/s`** (`5.369 ms`) | **`+27.8`** / **`+27.2 t/s` (`+17.5%`)** |
+| **`512`** | `155.2 t/s` | `170.49 t/s` | **`176.30 t/s`** (`5.672 ms`) | `~156 t/s` | **`176.24 t/s`** (`5.674 ms`) | **`+21.1`** / **`+20.2 t/s`** |
+| **`1,024`** | `152.65 t/s` | `161.91 t/s` | **`166.30 t/s`** (`6.013 ms`) | `154.79 t/s` | **`167.96 t/s`** (`5.954 ms`) | **`+13.7`** / **`+13.2 t/s`** |
+| **`2,048`** | `150.54 t/s` | `160.18 t/s` | **`163.54 t/s`** (`6.115 ms`) | `153.43 t/s` | **`166.85 t/s`** (`5.993 ms`) | **`+13.0`** / **`+13.4 t/s`** |
+| **`4,096`** | `149.69 t/s` | `155.38 t/s` | **`158.85 t/s`** (`6.295 ms`) | `150.37 t/s` | **`158.26 t/s`** (`6.319 ms`) | **`+9.2`** / **`+7.9 t/s`** |
+| **`8,192`** | `148.75 t/s` | `153.89 t/s` | **`157.13 t/s`** (`6.364 ms`) | `147.36 t/s` | **`153.11 t/s`** (`6.531 ms`) | **`+8.4`** / **`+5.8 t/s`** |
+| **`16,384`** | `146.25 t/s` | `150.91 t/s` | **`153.93 t/s`** (`6.496 ms`) | `141.32 t/s` | **`152.65 t/s`** (`6.551 ms`) | **`+7.7`** / **`+11.3 t/s`** |
+| **`32,768` (`32k`)** | `141.58 t/s` | `146.67 t/s` | **`149.59–155.97 t/s`**† | `135.53 t/s` | **`142.67–149.72 t/s`**† | **`+8.0..+14.4`** / **`+7.1..+14.2 t/s`** |
+| **`65,536` (`64k`)** | `134.07 t/s` | `139.63 t/s` | **`140.17 t/s`** (`7.134 ms`) | `121.89 t/s` | **`127.92 t/s`** (`7.817 ms`) | **`+6.1`** / **`+6.0 t/s`** |
+| **`131,072` (`128k`)** | `121.03 t/s` | `125.38 t/s` | **`126.38 t/s`** (`7.913 ms`) | `103.24 t/s` | **`106.50 t/s`** (`9.390 ms`) | **`+5.4`** / **`+3.3 t/s`** |
+| **`262,144` (`256k`)** | `101.32 t/s` | `104.50 t/s` | **`105.05 t/s`** (`9.519 ms`) | *(>20 GB)* | *(>20 GB)* | **`+3.7 t/s`** (`100%` resident) |
 
-> *10-ns X-Ray GPU breakdown at `pos=128` (`NVFP4-All`, `kv=q4`, `5.529 ms` GPU sum / `5.706 ms` wall = `175.26 tok/s`): `LOCAL40` `1.673 ms` (`qkv=1.400, loc=0.273`), `PLAIN24` `1.665 ms` (`wo=0.232, gu=0.794, dn=0.394, nr=0.103`), `LOOP24` `1.814 ms` (`wo=0.243, gu=0.802, dn=0.396, nc_dn=0.073, nc_gf=0.052`), `prep_pass` `0.038 ms`, `LM Head` `0.339 ms` (down from `0.633 ms`). DFlash2 speculative smoke on `v0.35`: `237.41 tok/s` (`tau=4.85`, `64/64` greedy match vs `176.09 tok/s` `B=1` baseline).*
-
----
-
-### 2. Full Context Matrix (`v0.32` Reference, `NVFP4-All`, `16 .. 256k` Resident — `kv=q4` & `kv=q8`, No MTP)
-
-| Context (tokens) | Prefill `q4` (cumul) | Prefill `q8` (cumul) | Decode `q4` (HIP Graph) | Decode `q4` (Direct) | Decode `q8` (HIP Graph) | Free VRAM (`q4` / `q8`) |
-|---:|---:|---:|---:|---:|---:|---|
-| **`16`** | `33.52 ms` (`477.3 t/s`) | `33.45 ms` (`478.3 t/s`) | **`158.33 t/s`** (`6.32 ms`) | `157.61 t/s` | **`159.09 t/s`** (`6.29 ms`) | `5,213` / `5,199 MiB` |
-| **`256`** | `68.52 ms` (`3,735.9 t/s`) | `68.23 ms` (`3,751.9 t/s`) | **`156.48 t/s`** (`6.39 ms`) | `155.51 t/s` | **`157.53 t/s`** (`6.35 ms`) | `5,213` / `5,199 MiB` |
-| **`1,024`** | `175.24 ms` (`5,843.4 t/s`) | `174.26 ms` (`5,876.2 t/s`) | **`152.65 t/s`** (`6.55 ms`) | `152.90 t/s` | **`154.79 t/s`** (`6.46 ms`) | `5,108` / `5,093 MiB` |
-| **`2,048`** | `319.50 ms` (`6,410.0 t/s`) | `318.05 ms` (`6,439.3 t/s`) | **`150.54 t/s`** (`6.64 ms`) | `149.90 t/s` | **`153.43 t/s`** (`6.52 ms`) | `4,879` / `4,850 MiB` |
-| **`4,096`** | `0.624 s` (`6,561.7 t/s`)* | `0.624 s` (`6,567.6 t/s`) | **`149.69 t/s`** (`6.68 ms`) | `150.15 t/s` | **`150.37 t/s`** (`6.65 ms`) | `5,302` / `5,226 MiB` |
-| **`8,192`** | `1.277 s` (`6,412.8 t/s`) | `1.275 s` (`6,427.5 t/s`) | **`148.75 t/s`** (`6.72 ms`) | `149.22 t/s` | **`147.36 t/s`** (`6.79 ms`) | `5,266` / `5,161 MiB` |
-| **`16,384`** | `2.656 s` (`6,169.8 t/s`) | `2.650 s` (`6,182.3 t/s`) | **`146.25 t/s`** (`6.84 ms`) | `146.18 t/s` | **`141.32 t/s`** (`7.08 ms`) | `5,194` / `5,031 MiB` |
-| **`32,768` (`32k`)** | `5.702 s` (`5,746.6 t/s`)* | `5.670 s` (`5,779.5 t/s`) | **`140.57–141.58 t/s`** (`7.06 ms`) | `141.75 t/s` | **`135.53 t/s`** (`7.38 ms`) | `5,050` / `4,771 MiB` |
-| **`65,536` (`64k`)** | `13.000 s` (`5,041.4 t/s`) | `12.884 s` (`5,086.7 t/s`) | **`133.14–134.07 t/s`** (`7.46 ms`) | `133.68 t/s` | **`121.89 t/s`** (`8.20 ms`) | `4,762` / `4,251 MiB` |
-| **`131,072` (`128k`)** | `58.76 s` (`2,231 t/s`)† | `58.71 s` (`2,233 t/s`)† | **`120.37–121.03 t/s`** (`8.26–8.31 ms`) | `119.80 t/s` | **`102.82–103.24 t/s`** (`9.69–9.73 ms`) | `4,186` / `3,211 MiB` |
-| **`204,800` (`200k`)** | `152.66 s` @192k (`1,288 t/s`)† | — | **`108.26 t/s`** (`9.24 ms`) | `108.32 t/s` | — | `3,538 MiB` (`q4`) |
-| **`262,144` (`256k`)** | `254.27 s` (`1,031 t/s`)† | — | **`100.51–101.32 t/s`** (`9.87–9.95 ms`) | `100.81 t/s` | — | **`3,052 MiB` (`q4`, 100% resident)** |
-
-> *\*`4k..64k` WMMA prefill measured with `batch=4096` (`ctx=67,584`; single-shot `ctx=36,864` reaches `6,627 t/s` @4k and `5,785 t/s` @32k). †`128k..256k` prefill measured end-to-end on real Python source corpus with WDDM-safe adaptive chunking (`2048 -> 1024 -> 512 -> 256 -> 128`, GPU compute time; wall time including WDDM yields: `69.4 s` @128k, `302.8 s` @256k).*
+> *\*`v0.35` `P=16` was `177.28 t/s` (`kv=q8`). †`32k` lower bound from resident sweep (`bench_arcan.py`), upper bound (`155.97 t/s Q4` / `149.72 t/s Q8`) from warm isolated `N=64` decode. 10-ns X-Ray GPU breakdown at `P=16` (`5.371 ms` = `186.17 t/s`): `QKV` `0.937 ms`, `Gate||Attn16` `0.649 ms`, `Gate+Up` `1.571 ms`, `Down+Wo (WO=36)` `1.168 ms`, `Glue+Ctrl+Rtr` `0.673 ms`, `LM Head Q2+Q8rr` **`0.207 ms`** (down from `0.633 ms` in `v0.32` and `0.339 ms` in `v0.35`). On `UD-Q4_K_M` and `IQ4_NL`, `v0.35+` persistent megakernel lifts `P=64` to `168.81 t/s` and `167.86 t/s` respectively.*
 
 ---
 
-### 3. Lossless DFlash2 MTP + SAM Scaling (`v0.32`, `16 .. 256k`, `kv=q4` & `kv=q8`)
+### 2. WMMA Prefill & Multi-Turn Append (`v0.36`, Windows 11 WDDM, `0 TDR`)
 
-Measured end-to-end with **default unmodified `DFlash2Draft`** (`q8/bf16` up to `128k`, automatic VRAM-safe `q4/q8` at `256k`) on real code-corpus prefix + Python/Dijkstra completion (`T=0.0`, `160` tokens, `NVFP4-All`):
+Zero-spill `DB=2` (`smem.kv[2]`) in `Q8 far_iu8`, overlapped K+V loads in `Q4/Q8 far_f16`, 32-bit `a_off` in MoE `gate_coop`, and VRAM-aware `batch=2048` WDDM pacing (removing the old `bs=512`/`256` cap and `sleep()` yields on Windows):
+
+| Context | Prefill `v0.36` `Q4` (`batch=2048`) | Prefill `v0.36` `Q8` (`batch=2048`) | Append `+1024` (`Q4`) | Append `+512` (`Q4`) | Append `+256` (`Q4`) |
+|---:|---:|---:|---:|---:|---:|
+| **`0 → 4k`** | **`6,359.4 t/s`** (`0.644 s`)* | — | `4,954.5 t/s` | `4,726.2 t/s` | `3,660.5 t/s` |
+| **`16k`** | **`6,027.7 t/s`** (`2.718 s`) | — | `4,374.1 t/s` | `4,243.8 t/s` | `3,049.7 t/s` |
+| **`32k`** | **`5,617.7 t/s`** (`5.833 s`, **`+4.1%`**) | **`5,666.4 t/s`** (`5.783 s`, **`+4.8%`**) | `3,838.7 t/s` | `3,767.5 t/s` | `2,736.1 t/s` |
+| **`64k`** | **`4,937.2 t/s`** (`13.27 s`, **`+16%`** vs Win `v0.35`) | — | `3,226.4 t/s` | `3,113.8 t/s` | `1,729.3 t/s` |
+| **`128k`** | **`2,507.9 t/s`** (`52.27 s` @ `bs=256`, **`+12.4%`**) | — | `2,016.5 t/s` | `1,992.5 t/s` | `1,902.1 t/s` |
+
+> *\*With explicit `batch=4096` (`pos + total < 16384`), `4k` single-shot prefill reaches **`6,627 tok/s`** (`0.624 s`).*
+
+---
+
+### 3. Lossless DFlash2 + UBTree + SAM Speculative Decoding (`v0.36` & `v0.32` Scaling)
+
+#### 3.1 `v0.36` Kernel Wins & End-to-End (`NVFP4-All`, default `wq=auto/cbq=auto → q4/q8`, `0 TDR`)
+
+- **Draft & UBTree (`P=2048`):** shared `Q2/Q4` LM head (`0.702 → 0.393 ms`, `0 B` extra VRAM), 4-wave parallel `df_ubtree_builder_kernel` (`V=50, 16w`, selector `B=16`: **`0.268 → 0.030 ms`**), full tree draft **`1.302 / 1.454 / 1.614 ms`** (`wq=q4`, `B=8/12/16`) and **`1.517 / 1.608 / 1.720 ms`** (`wq=q8`).
+- **Verify XRAY (`B=4/8/12/16`):** `verify head` **`0.680 → 0.402 ms`**, fused `W_o + post_conv` **`1.455 → 1.340 ms`**, `verify_moe_down_hybrid<NVFP4>` **`98 → 90 VGPR (16w/SIMD)`**, and WGP-aligned `31/63` global KV splits (`B=12/16`):
+  - **`Q4` `P=75`**: `10.90 / 13.07 / 14.91 / 15.92 ms` | **`Q4` `P=32k`**: `13.26 / 15.11 /` **`17.33 (-0.43)`** `/` **`18.61 (-0.20) ms`**
+  - **`Q8` `P=75`**: `10.86 / 12.84 / 14.61 /` **`15.55 (-0.67) ms`** | **`Q8` `P=32k`**: **`13.57 (-0.66)`** `/ 15.50 /` **`18.36 (-0.20)`** `/` **`19.37 (-0.42) ms`**
+- **End-to-End (`N=256`, isolated WDDM-safe runs, `wq=auto/cbq=auto → q4/q8`, `0 TDR`):**
+
+| Benchmark (`v0.36`, `NVFP4-All`) | `P` | `Q4` `B=1` | **`Q4` MTP (`tau`, speedup)** | `Q4` Free VRAM | `Q8` `B=1` | **`Q8` MTP (`tau`, speedup)** | `Q8` Free VRAM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Python AVL Tree (`T=0.0`)** | 54 | `176.43 t/s` | **`410.67 t/s`** (`7.97`, **`2.33×`**)* | `4,498 MiB` | `179.19 t/s` | **`347.25 t/s`** (`6.89`, **`1.94×`**) | `4,508 MiB` |
+| **C++20 SPSC Ring (`T=0.0`)** | 66 | `178.32 t/s` | **`270.52 t/s`** (`4.81`, **`1.52×`**) | `4,498 MiB` | `177.61 t/s` | **`258.28 t/s`** (`4.47`, **`1.45×`**) | `4,484 MiB` |
+| **C++20 SPSC Ring (`T=0.6`, `top_p=0.95`)** | 66 | — | **`256.14 t/s`** (`4.47`) | `4,474 MiB` | — | **`264.53 t/s`** (`4.72`) | `4,459 MiB` |
+| **Hard C++20 Prompt (`T=0.0`, prose/design)** | 75 | `178.03 t/s` | **`203.53 t/s`** (`2.80`, **`1.14×`**) | `4,498 MiB` | `176.93 t/s` | **`197.84 t/s`** (`2.90`, **`1.12×`**) | `4,520 MiB` |
+| **Long Context `32k` (`T=0.0`)** | 32,768 | `153.43 t/s` | **`159.67 t/s`** (`2.80`, **`1.04×`**) | `3,815 MiB` | `147.25 t/s` | **`154.85 t/s`** (`2.65`, **`1.05×`**) | `3,556 MiB` |
+| **Long Context `60k` (`T=0.0`)** | 60,000 | `146.15 t/s` | **`176.21 t/s`** (`3.40`, **`1.21×`**) | `4,050 MiB` | `137.27 t/s` | **`160.65 t/s`** (`3.15`, **`1.17×`**) | `3,603 MiB` |
+
+> *\*Post-rebuild Python AVL smoke (`N=160`) reached **`424.65 tok/s`** (`tau=8.37`); `T=0` C++ code suite (`Track 2`) reached **`294.6 tok/s`** (`+12.3%` vs `262.3`) and `T=0.7` with repeat/presence/frequency penalties jumped **`136.4 → 146.5 tok/s` (`+7.4%`)** via native on-GPU UBTree ancestor-path penalties (`inkling_dflash2_prep_verify_sample_tree`, `max_abs_diff = 9.54e-7`).*
+
+#### 3.2 Full Context MTP Scaling Reference (`v0.32`, `16 .. 256k`, `kv=q4` & `kv=q8`)
+
+Measured end-to-end on real code-corpus prefix + Python/Dijkstra completion (`T=0.0`, `160` tokens, `NVFP4-All`):
 
 | Prefix | `kv=q4` Real Prefill (GPU) | `kv=q4` `B=1` | **`kv=q4` MTP (`tau`, speedup)** | `kv=q4` Free VRAM (`MTP`) | `kv=q8` `B=1` | **`kv=q8` MTP (`tau`, speedup)** | `kv=q8` Free VRAM (`MTP`) |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -125,25 +145,11 @@ Measured end-to-end with **default unmodified `DFlash2Draft`** (`q8/bf16` up to 
 
 ---
 
-### 4. Hybrid Diagonal PHOTON (`B=4`, `5,23`) — `4k → 512k` Full-Context Resident (`v0.35`, Zero Offload)
+### 4. PHOTON KV Compression (Experimental — Temporarily Disabled)
 
-Exploiting `Inkling-2-Mini`'s looped architecture (keeping single-visit global entry/exit layers `L5` & `L23` 100% uncompressed 1:1 while applying head-isolated block-diagonal **PHOTON `B=4`** compression + FP32 LoRA strictly to the 6 looped core global visits `L11` & `L17`), Arcan achieves **`2.29×` global KV compression** with **no sparse/eviction attention** and **`PPL4.5K = 7.434`** vs Vanilla `7.399` (**`+0.036` / `0.48%`**). See [`docs/HYBRID_DIAGONAL_PHOTON.md`](docs/HYBRID_DIAGONAL_PHOTON.md) for the full design & ablation study.
-
-Measured end-to-end on **`Inkling-2-Mini-NVFP4-All.gguf`** (`kv=q4`, `use_graph=True`, RX 7900 XT 20 GB, Windows 11, **[`inkling2_mini_hybrid523_B4_diag_BEST.safetensors`](https://github.com/Azcar15/Arcan/releases/download/v0.35/inkling2_mini_hybrid523_B4_diag_BEST.safetensors)** (`39.5 MB`, SHA-256 `13550f82...09b4700`), **`35/35` strict 5-NIAH exact match & `35/35` clean stop**):
-
-| Context (`L`) | 5-NIAH Strict | Clean Stop | Prefill Speed (Time) | `B=1` Decode (Latency) | Total KV Cache | Free VRAM | Offloading |
-| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `4,086` (`4k`) | **`5/5`** | `5/5` | `5,867 tok/s` (`0.7s`) | — | `122.9 MB` | `4.92 GiB` | None |
-| `16,409` (`16k`) | **`5/5`** | `5/5` | `5,548 tok/s` (`3.0s`) | **`151.3 tok/s`** (`6.61 ms`) | `184.3 MB` | `4.81 GiB` | None |
-| `32,763` (`32k`) | **`5/5`** | `5/5` | `5,226 tok/s` (`6.3s`) | — | `231.5 MB` | `4.76 GiB` | None |
-| `65,524` (`64k`) | **`5/5`** | `5/5` | `4,076 tok/s` (`16.1s`) | — | `363.6 MB` | `4.64 GiB` | None |
-| `131,040` (`128k`) | **`5/5`** | `5/5` | `3,400 tok/s` (`38.5s`) | **`135.6 tok/s`** (`7.37 ms`) | `627.8 MB` | `4.40 GiB` | None |
-| `262,161` (`256k`) | **`5/5`** | `5/5` | `2,856 tok/s` (`91.8s`) | **`124.8 tok/s`** (`8.01 ms`, **`+25%`**) | **`1,175.2 MB`** (`2.13×` smaller) | `3.89 GiB` | None |
-| **`524,267` (`512k`)** | **`5/5`** | **`5/5`** | **`1,985 tok/s` (`4.4 min`)** | **`104.5 tok/s`** (`9.57 ms`) | **`2,213.3 MB` (`2.06 GiB`)** | **`2.96 GiB`** | **None** |
-
-> **Diagonal PHOTON fast path (`v0.35`):** When loading a block-diagonal checkpoint (`off_max == 0`, auto-detected in `run_inkling.py`; override with `INKLING_PHOTON_FORCE_DENSE=1`), Arcan uploads compact `FP16[B][1024]` weights (`-32 MB` VRAM) and dispatches `photon_compress_*_diag` (`V=28..32, LDS=4..32 B, Priv=0, 8 blk/WGP`), slashing the `pos % 4 == 3` compression spike (`+0.409 → +0.032 ms` `q4`, `+0.408 → +0.038 ms` `q8`) and lifting `NVFP4-All` PHOTON throughput (`Dec@4k`: **`155.31 t/s`** `q4` / **`152.34 t/s`** `q8`; `Dec@16k`: **`153.82 t/s`** `q4`; `PF4k`: **`6,295 t/s`** `q4` / **`6,300 t/s`** `q8`; `PF16k`: **`6,070 t/s`** `q4`, `-60.3 ms`).
+> **Temporarily disabled:** PHOTON KV-cache compression is an **experimental format** and has been **temporarily disabled by default** because it exhibits **very high quality loss** in real-world generation. All previously reported PHOTON benchmark, perplexity, and NIAH results have been removed.
 >
-> **`1M` (`1,048,576`) note:** Hybrid `5,23` compresses `1M` KV to **`4.03 GiB` (`4,327 MB`)** vs Vanilla `9.00 GiB` and prefills all `1,046,532` tokens cleanly on 20 GB at **`1,399 tok/s` (`12.5 min`)**, leaving `1.43 GiB` free VRAM (`host_mapped=[token_embd]`). On a live Windows 11 desktop, `< 1.5 GiB` free hits WDDM PCIe paging TDR (`Event ID 4101`), so **`512k` (`2.96 GiB` free, zero offload)** is the production Windows desktop ceiling; full `1M` targets headless Linux ROCm or `24 GB+` GPUs.
+> For long-context inference, use Arcan's exact uncompressed `Q4` or `Q8` paged KV cache (`128k–256k` resident on 20 GB VRAM, `512k` resident with `INKLING_HOST_EMBED=1`). The experimental kernels remain gated behind `INKLING_PHOTON_EXPERIMENTAL=1` for R&D only — see [`docs/HYBRID_DIAGONAL_PHOTON.md`](docs/HYBRID_DIAGONAL_PHOTON.md).
 
 ---
 
@@ -171,7 +177,7 @@ Measured on the exact same `Inkling-2-Mini-IQ4_NL.gguf` (`16.42 GiB`) from the i
 | Free VRAM at `32k` (`kv=q8`) | `1,490 MiB` | `2,831 MiB` | **`2,911 MiB`** | **`3,074 MiB`** (`q4`) | **`+1,421 MiB`** headroom |
 | 1st decode step (Graph capture) | `3,038 ms` | `~13.3 ms` | **`~17.8 ms`** | **`~98 ms` TTFT** *(cold MTP)* | **`~170×`** faster than `v0.1` |
 
-> **`v0.35` leap on the same `IQ4_NL` (`16.42 GiB`) model:** the 4-launch persistent decode megakernel + exact 2-stage `Q4→Q8` LM Head pushes lossless `B=1` decode (`kv=q4`, `P=64`) from `153.14` → **`167.86 tok/s`** (**`+9.6%` vs `v0.32`**, **`+16.0%` vs `v0.1`**; see Section 1 for full `v0.35` `NVFP4-All` `177.3 tok/s`, `UD-Q4_K_M` `168.8 tok/s`, and `512k` Hybrid Diagonal PHOTON `104.5 tok/s` results).
+> **`v0.35` leap on the same `IQ4_NL` (`16.42 GiB`) model:** the 4-launch persistent decode megakernel + exact 2-stage `Q4→Q8` LM Head pushes lossless `B=1` decode (`kv=q4`, `P=64`) from `153.14` → **`167.86 tok/s`** (**`+9.6%` vs `v0.32`**, **`+16.0%` vs `v0.1`**; see Section 1 for full `v0.35` `NVFP4-All` `177.3 tok/s` and `UD-Q4_K_M` `168.8 tok/s` results).
 
 ---
 
@@ -234,14 +240,10 @@ python scripts\run_inkling.py --kv-type q4 --context 32768 --prompt "Explain RDN
 # Lossless DFlash2 MTP + SAM speculative generation (Python API)
 python -c "from pathlib import Path; import sys; sys.path.insert(0, 'scripts'); from run_inkling import Decoder; from inkling_tokenizer import InklingTokenizer; from dflash2_spec import DFlash2Draft; m=Path(r'path\to\Inkling-2-Mini-NVFP4-All.gguf'); d=Path(r'path\to\Inkling-2-Mini-DFlash2'); tk=InklingTokenizer(m); ids=tk.encode(tk.apply_chat_template([{'role':'user','content':'Write a C++20 ring buffer.'}], reasoning_effort=0.0), parse_special=True); dec=Decoder(m, context=8192, kv_type='q4'); df=DFlash2Draft(d, dec); out=df.generate_speculative(ids, max_new_tokens=256, temperature=0.0); print(f\"{out['tok_s']:.1f} tok/s (tau={out['tau']:.2f})\")"
 
-# 512k full-context resident on 20 GB VRAM (zero offload) via Hybrid Diagonal PHOTON (5,23)
-python scripts\run_inkling.py --kv-type q4 --context 528384 --photon path\to\inkling2_mini_hybrid523_B4_diag_BEST.safetensors --prompt "Hello from 512k resident PHOTON!" --generate 64
-
 # Experimental 512k exact uncompressed resident context on 20 GB VRAM (1M on 24 GB+ GPUs)
 $env:INKLING_HOST_EMBED = "1"
 python scripts\run_inkling.py --kv-type q4 --context 524288 --prompt "Hello from 512k exact context!" --generate 64
 ```
-> **Download PHOTON weights (`39.5 MB`):** [`inkling2_mini_hybrid523_B4_diag_BEST.safetensors`](https://github.com/Azcar15/Arcan/releases/download/v0.35/inkling2_mini_hybrid523_B4_diag_BEST.safetensors) (attached to [Release `v0.35`](https://github.com/Azcar15/Arcan/releases/tag/v0.35), SHA-256: `13550f82704359412bb6f59b121de19369fb3c07ffca3943c3842666f09b4700`).
 
 ### 4. Multi-Protocol HTTP API Server (`OpenAI` / `Anthropic` / `Ollama` / `llama.cpp`)
 ```powershell
@@ -250,9 +252,6 @@ python scripts\arcan_server.py --model path\to\Inkling-2-Mini-NVFP4-All.gguf --k
 
 # Lossless DFlash2 MTP + SAM speculative serving (2-3x faster, real-time SSE/NDJSON + multi-turn prefix KV cache)
 python scripts\arcan_server.py --model path\to\Inkling-2-Mini-NVFP4-All.gguf --draft path\to\Inkling-2-Mini-DFlash2 --kv-type q4 --context 65536 --port 8080
-
-# 512k full-context resident serving on 20 GB VRAM via Hybrid Diagonal PHOTON (5,23)
-python scripts\arcan_server.py --model path\to\Inkling-2-Mini-NVFP4-All.gguf --photon path\to\inkling2_mini_hybrid523_B4_diag_BEST.safetensors --kv-type q4 --context 528384 --port 8080
 ```
 Supported endpoints:
 - **OpenAI:** `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`
@@ -295,24 +294,27 @@ scripts\build-inkling.cmd C:\path\to\llama.cpp
 | `HIP_PATH` | ROCm root directory (`amdhip64_6.dll` and `hipcc`) | `C:\Program Files\AMD\ROCm\6.2` |
 | `INKLING_MODEL` | Default `.gguf` model path for CLI, server & benchmarks | unset |
 | `INKLING_KV_TYPE` | Global KV cache format: `q4` (recommended for 128k–512k+) or `q8` | `q8` (or `--kv-type`) |
-| `INKLING_PHOTON` | Path to Hybrid Diagonal PHOTON `.safetensors` weights (`--photon`) | unset |
-| `INKLING_PHOTON_KEEP_EXACT` | Comma-separated global physical layers kept 1:1 uncompressed (e.g. `5,23`; auto-detected for Hybrid checkpoints) | auto / unset |
-| `INKLING_PHOTON_FORCE_DENSE` | Force dense `1024×(B·1024)` PHOTON compressor path instead of auto-detected block-diagonal fast path (`1`/`0`) | `0` |
+| `INKLING_PHOTON` | **[EXPERIMENTAL / TEMPORARILY DISABLED — high quality loss]** Path to experimental PHOTON `.safetensors` weights (`--photon`; requires `INKLING_PHOTON_EXPERIMENTAL=1`) | unset |
+| `INKLING_PHOTON_EXPERIMENTAL` | Explicit opt-in (`1`) to unlock temporarily disabled experimental PHOTON KV compression (very high quality loss) | `0` |
+| `INKLING_PHOTON_KEEP_EXACT` | **[EXPERIMENTAL]** Comma-separated global physical layers kept 1:1 uncompressed when `INKLING_PHOTON_EXPERIMENTAL=1` | auto / unset |
+| `INKLING_PHOTON_FORCE_DENSE` | **[EXPERIMENTAL]** Force dense `1024×(B·1024)` PHOTON compressor path instead of block-diagonal fast path (`1`/`0`) | `0` |
 | `INKLING_LOCAL_Q8` | Store 40 local SWA-1024 KV layers in `Q8` (`1`) vs `FP16` (`0`) | `1` |
 | `INKLING_HOST_EMBED` | Offload `token_embd.weight` (`0.48 GiB`) to host-mapped RAM (`1`/`0`/auto) | auto |
 | `INKLING_HOST_HEAD` | Experimental: offload `output.weight` to host-mapped RAM (Linux 24 GB `1M`) | `0` |
 | `INKLING_Q4_FAR_SPLITS` | Override global Q4 attention split count (`1` ≤1k, `12` ≤4k, `21` ≤16k, `42` >16k) | auto |
 | `INKLING_DFLASH2_DRAFT` | Default DFlash2 draft directory path for `arcan_server.py --draft` | unset |
-| `INKLING_DFLASH2_WQUANT` | DFlash2 draft weight quantization (`q8`, `q4`, `auto`: `q8` <196k, `q4` ≥196k) | `auto` |
-| `INKLING_DFLASH2_CBQUANT` | DFlash2 draft context-KV quantization (`bf16`, `q8`, `auto`: `bf16` <196k, `q8` ≥196k) | `auto` |
+| `INKLING_DFLASH2_WQUANT` | DFlash2 draft weight quantization (`q8`, `q4`, `auto`: `q4` on ≤20 GB Windows WDDM, `q8` when ≥5.8 GiB headroom / Linux) | `auto` |
+| `INKLING_DFLASH2_CBQUANT` | DFlash2 draft codebook quantization (`bf16`, `q8`, `auto`: `q8` on ≤20 GB Windows WDDM, `bf16` when ≥5.8 GiB headroom / Linux) | `auto` |
 | `INKLING_DFLASH2_TREE` | Enable zero-training on-GPU UBTree speculative decoding (`1`=enabled, `0`=linear DFlash2) | `1` |
 | `INKLING_UBTREE_LAM_DECAY` | UBTree Depth Calibration bigram decay (`λ_i = decay^i`, `0.0..1.0`) | `0.85` |
 | `INKLING_UBTREE_CAL_TEMP` | UBTree Depth Calibration softmax temperature for tree probability calibration | `1.25` |
 | `INKLING_UBTREE_MAX_BRANCH` | Maximum children pushed per expanded UBTree node (`1..16`) | `8` |
 | `INKLING_VERIFY_MOE_WMMA` | Hybrid INT8 WMMA MoE verify (`0`=scalar, `1`=WMMA for `B>=8`, `2`=always) | `1` |
 | `INKLING_VERIFY_HEAD_WMMA` | WMMA LM-Head verify threshold (`3`=WMMA for `B>=4`) | `3` |
-| `INKLING_VERIFY_MAX_SEGS` | Windows PAL verify graph segment cap (`2..8`) | `6` |
-| `INKLING_HEAD_Q4` | Exact 2-stage `Q4→Q8` LM Head screening (`~260 MB` shadow buffer, `-0.29 ms/tok`, exact argmax) | `1` |
+| `INKLING_VERIFY_MAX_SEGS` | Windows PAL verify graph segment cap (`2..12`) | `8` |
+| `INKLING_HEAD_BITS` | Exact 2-stage LM-head screening width (`2`: `144 MiB` `Q2→Q8`, `4`: `259 MiB` `Q4→Q8`, `8`/`0`: exact `Q8` single-stage) | `2` |
+| `INKLING_OVERLAP_GATE` | Overlap gate projection with local SWA attention in decode megakernel (`auto`: `pos <= 1024`, `1`/`0`) | auto |
+| `INKLING_MALL_WO_MB` | MALL L3 working-set cap (MiB) for `W_o` non-temporal load policy | `36` |
 | `INKLING_MEGA_RUN` | Enable `216`-block persistent local-run decode megakernels (`1`/`0`) | `1` |
 | `INKLING_MEGA_FULL` | Enable 4-launch full-model decode megakernel + direct dispatch for `pos < 1008` (`1`/`0`) | `1` |
 | `INKLING_FUSE_QKV_GLOBAL` | Fuse global `QKV + near_split8` (`126`-block kernel) | `1` |
@@ -326,7 +328,6 @@ scripts\build-inkling.cmd C:\path\to\llama.cpp
 > **VRAM guidelines (RX 7900 XT 20 GB, Windows 11):**
 > - Up to **`256k` resident (Plain `B=1` & DFlash2 MTP):** use `--kv-type q4` (`NVFP4-All` leaves **`~3.0 GiB` free** in `B=1` / **`~2.45 GiB` free** during `MTP`; `NVFP4-23` leaves **`~2.57 GiB`** in `B=1` / **`~1.97 GiB`** during `MTP`).
 > - Up to **`128k` resident in `kv=q8` (Plain `B=1` & DFlash2 MTP):** `NVFP4-All` leaves **`~3.21 GiB` free** in `B=1` / **`~2.31 GiB` free** during `MTP`.
-> - **`512k` resident via Hybrid Diagonal PHOTON (`5,23`):** use `NVFP4-All` + `--kv-type q4` + `--photon ...hybrid523_B4_diag_BEST.safetensors` (**`2.96 GiB` free VRAM**, zero weight offloading, `104.5 tok/s`, `35/35` strict NIAH).
 > - **`512k` exact uncompressed (experimental):** use `NVFP4-All` + `--kv-type q4` + `INKLING_HOST_EMBED=1` (`~1.21 GiB` free VRAM).
 > - **`1M` resident (experimental):** requires a **24 GB+** GPU (e.g. RX 7900 XTX) with `kv=q4` and host-mapped embedding/head.
 
@@ -337,10 +338,10 @@ scripts\build-inkling.cmd C:\path\to\llama.cpp
 ```text
 Arcan/
 ├── docs/
-│   └── HYBRID_DIAGONAL_PHOTON.md          # Hybrid Diagonal PHOTON (5,23) architecture, ablations & 4k–512k/1M benchmarks
+│   └── HYBRID_DIAGONAL_PHOTON.md          # Experimental PHOTON KV compression status note (temporarily disabled — high quality loss)
 ├── kernels/
-│   ├── inkling_decode.h / .hip.cpp        # Session, paged Q4/Q8 KV, dual exact/far PHOTON pools, WMMA prefill, fused QKV+Attn, HIP Graphs, argmax, verify dispatch
-│   ├── inkling_photon.hip.hpp             # Native PHOTON (B=4/8) WMMA prefill, decode/verify/settle compressors & Q8 near/far decode kernels
+│   ├── inkling_decode.h / .hip.cpp        # Session, paged Q4/Q8 KV, WMMA prefill, fused QKV+Attn, HIP Graphs, argmax, verify dispatch
+│   ├── inkling_photon.hip.hpp             # Experimental PHOTON (B=4/8) KV compression kernels (temporarily disabled by default)
 │   ├── inkling_verify.hip.hpp             # Multi-token & UBTree verify (B=4..64), MaxB=4 & universal hybrid INT8 WMMA MoE, tree KV/conv settle
 │   ├── inkling_dflash2.h / .hip.cpp       # Native RDNA3 DFlash2 + on-GPU UBTree draft model (q8/q4 weights, bf16/q8 KV, ~2 ms/step)
 │   ├── inkling_experts.h / .hip.cpp       # Multi-quant (NVFP4/IQ4_NL/Q5_K/Q8_0) MoE repack, GEMV & WMMA prefill (ntload coop)
@@ -350,10 +351,10 @@ Arcan/
 │   └── inkling_wmma.hip.hpp               # RDNA3 Wave32 16x16x16 FP16 & INT8 WMMA, producer-consumer barriers & gl2/nt load primitives
 ├── scripts/
 │   ├── build-inkling.cmd                  # Portable Windows ROCm + MSVC 4-DLL builder
-│   ├── run_inkling.py                     # Core ctypes GGUF WeightArena uploader, PHOTON .safetensors loader, KV snapshot/restore, Python Decoder API & CLI
+│   ├── run_inkling.py                     # Core ctypes GGUF WeightArena uploader, KV snapshot/restore, Python Decoder API & CLI
 │   ├── dflash2_spec.py                    # Lossless DFlash2 + SAM adaptive speculative decoding driver (T=0 & Leviathan T>0)
 │   ├── inkling_tokenizer.py               # Standalone pure-Python GGUF BPE tokenizer & Inkling2 chat template
-│   ├── arcan_server.py                    # Multi-protocol HTTP API server (OpenAI, Anthropic, Ollama, llama.cpp; optional --draft MTP & --photon)
+│   ├── arcan_server.py                    # Multi-protocol HTTP API server (OpenAI, Anthropic, Ollama, llama.cpp; optional --draft MTP)
 │   ├── test_arcan_sampling.py             # Unit tests for sampling, repeat penalty & DFlash2 server streaming/cache/cancel
 │   ├── bench_arcan.py                     # Resident (16..512k) & ring-scan benchmark suite
 │   ├── bench_inkling_*.py                 # Graph, prefill, matrix WMMA, MoE & controller microbenchmarks
@@ -387,10 +388,9 @@ Arcan is an independent clean-room HIP C++ engine that implements and builds upo
 - **UBTree** — Chumeng Liang, Linxuan Wang, Xinyu Peng et al. (Inclusion AI, UIUC, Purdue), *"UBTree: Parallel Tree Drafting via Unigram and Bigram Models for Speculative Decoding"* ([arXiv:2609.39972](https://arxiv.org/abs/2609.39972)) — adapted in Arcan's zero-training on-GPU `df_ubtree_builder_kernel` with depth calibration
 - **SAM-Decoding** — Yuxuan Hu, Ke Wang, Xiaokang Zhang et al., *"SAM-Decoding: Speculative Decoding via Suffix Automaton"* ([arXiv:2411.10666](https://arxiv.org/abs/2411.10666)) — inspiration for Arcan's lightweight `SuffixMatcher` continuation lookup
 
-### KV Compression & Adaptation
-- **PHOTON** — Yuma Ichikawa, Naoya Takagi, Takumi Nakagawa, Yuzi Kanazawa & Akira Sakai (Fujitsu, RIKEN AIP, Institute of Science Tokyo, Tokai University), *"PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and Memory-Efficient Language Generation"* ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687)) — inspiration for Arcan's Hybrid Diagonal PHOTON (`5,23`, `B=4`) KV-cache compression retrofit
+### KV Compression & Adaptation (Experimental)
+- **PHOTON** — Yuma Ichikawa, Naoya Takagi, Takumi Nakagawa, Yuzi Kanazawa & Akira Sakai (Fujitsu, RIKEN AIP, Institute of Science Tokyo, Tokai University), *"PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and Memory-Efficient Language Generation"* ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687)) — inspiration for Arcan's experimental PHOTON KV-cache compression prototype (temporarily disabled due to high quality loss)
 - **LoRA** — Edward J. Hu, Yelong Shen, Phillip Wallis et al. (Microsoft, 2021), *"LoRA: Low-Rank Adaptation of Large Language Models"* ([arXiv:2106.09685](https://arxiv.org/abs/2106.09685))
-- **FineWeb-Edu** — Guilherme Penedo et al. (Hugging Face, 2024), *"The FineWeb Datasets: Decanting the Web for the Finest Text Data at Scale"* ([arXiv:2406.17557](https://arxiv.org/abs/2406.17557)) — prose corpus used during Hybrid Diagonal PHOTON distillation
 
 ### Attention Kernels, Sampling & Ecosystem Formats
 - **Online Softmax & FlashAttention / FlashAttention-2** — Maxim Milakov & Natalia Gimelshein (2018), *"Online normalizer calculation for softmax"* ([arXiv:1805.02867](https://arxiv.org/abs/1805.02867)); Tri Dao et al. ([arXiv:2205.14135](https://arxiv.org/abs/2205.14135), [arXiv:2307.08691](https://arxiv.org/abs/2307.08691))

@@ -38,8 +38,8 @@ typedef struct inkling_dflash2_weights {
     const void  * target_head;              // [201024, 2304] Q8Tile16
     int32_t       valid_vocab_size;         // 200058
 
-    // Optional draft-owned Q4Tile16 copy of target_head (if NULL, uses shared Q8 target_head)
-    const void  * target_head_q4;           // [200058, 2304] DfQ4Tile16 (optional)
+    // Optional draft-owned Q4Tile16 or shared Decoder Q2/Q4 shadow copy of target_head
+    const void  * target_head_q4;           // [200058, 2304] DfQ4Tile16, Q2HeadTile16, or Q4HeadTile16 (optional)
     int32_t       weight_quant;             // 0 = Q8Tile16, 1 = DfQ4Tile16 (group-16 FP16 scales)
     int32_t       cb_quant;                 // 0 = BF16 [201024, 256], 1 = DfQ8Row256 [201024]
 
@@ -51,6 +51,7 @@ typedef struct inkling_dflash2_weights {
     const void  * selector_pred_cb;         // [201024, 256] BF16 or DfQ8Row256
     const void  * selector_succ_cb;         // [201024, 256] BF16 or DfQ8Row256
     inkling_dflash2_layer_weights layers[5];
+    int32_t       target_head_bits;         // 0 = default (DfQ4Tile16 if target_head_q4 else Q8), 2 = Q2HeadTile16, 4 = Q4HeadTile16, 8 = force Q8
 } inkling_dflash2_weights;
 
 #define INKLING_DFLASH2_MAX_BLOCK 16
@@ -168,6 +169,15 @@ INKLING_DFLASH2_EXPORT int inkling_dflash2_step_and_draft_tree(
 INKLING_DFLASH2_EXPORT int inkling_dflash2_prep_verify_sample(
     inkling_dflash2_session * session, float * d_logits8, int count, int vocab_size,
     float temperature, const int32_t * draft_tokens_host,
+    const int32_t * pen_ids_host, const int32_t * pen_counts_host, int pen_len,
+    float repeat_penalty, float presence_penalty, float frequency_penalty,
+    const inkling_dflash2_sample_out ** out_ptr);
+
+// Tree-aware variant of prep_verify_sample: applies exact ancestor-path penalties per tree node
+// using tree_masks_host[row] (bitmask including root 0 and self; extra tokens are bits >= 1).
+INKLING_DFLASH2_EXPORT int inkling_dflash2_prep_verify_sample_tree(
+    inkling_dflash2_session * session, float * d_logits8, int count, int vocab_size,
+    float temperature, const int32_t * tree_tokens_host, const uint16_t * tree_masks_host,
     const int32_t * pen_ids_host, const int32_t * pen_counts_host, int pen_len,
     float repeat_penalty, float presence_penalty, float frequency_penalty,
     const inkling_dflash2_sample_out ** out_ptr);
